@@ -36,6 +36,9 @@ type Options struct {
 	Remote storage.Backend
 	// Compression is applied to uploads. Downloads of any method work.
 	Compression codec.Method
+	// RemoteMaxSize makes the server delete the least recently used remote
+	// objects above this size; 0 never.
+	RemoteMaxSize int64
 	// IdleTimeout stops the server after this long without sessions; 0
 	// disables it.
 	IdleTimeout time.Duration
@@ -99,6 +102,7 @@ func New(opts Options) *Server {
 	}
 	if opts.Remote != nil {
 		s.remote = newRemote(opts.Remote, opts.Cache, opts.Compression, logf)
+		s.remote.maxSize = opts.RemoteMaxSize
 	}
 	if opts.Executable != "" {
 		s.exe = newExeWatch(opts.Executable)
@@ -251,6 +255,9 @@ loop:
 		case <-s.activity:
 			s.saveStats()
 			lastSave = time.Now()
+			if s.remote != nil {
+				s.remote.trimIfDue(lastSave)
+			}
 			if s.activeSessions() == 0 {
 				stopBusy()
 			} else if busy == nil {
@@ -287,6 +294,9 @@ loop:
 	// No installation may start or still run once the daemon is going
 	// away.
 	<-updateDone
+	if s.remote != nil {
+		s.remote.cancelTrim() // a trim on request is a session too
+	}
 	s.drain()
 	if s.remote != nil {
 		s.remote.close(s.opts.DrainTimeout)
@@ -522,6 +532,15 @@ func (s *Server) control(req *protocol.Request) *protocol.Response {
 	case protocol.CmdTrim:
 		n, b := s.cache.Trim()
 		v = CleanResult{Entries: n, Bytes: b, Size: s.cache.Size()}
+	case protocol.CmdRemoteTrim:
+		if s.remote == nil {
+			return &protocol.Response{ID: req.ID, Err: errNoRemoteLimit.Error()}
+		}
+		res, err := s.remote.trimNow()
+		if err != nil {
+			return &protocol.Response{ID: req.ID, Err: err.Error()}
+		}
+		v = res
 	case protocol.CmdShutdown:
 		s.Shutdown()
 		v = s.status()

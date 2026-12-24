@@ -16,6 +16,7 @@ import (
 
 // fakeBackend answers with the functions a test sets.
 type fakeBackend struct {
+	memBackend
 	get func(ctx context.Context) (*storage.Object, error)
 	put func(ctx context.Context) error
 }
@@ -25,8 +26,6 @@ func (f *fakeBackend) Get(ctx context.Context, _ string) (*storage.Object, error
 func (f *fakeBackend) Put(ctx context.Context, _ string, _ int64, _ io.Reader) error {
 	return f.put(ctx)
 }
-
-func (f *fakeBackend) Close() error { return nil }
 
 func openRemote(t *testing.T, b storage.Backend) *remote {
 	t.Helper()

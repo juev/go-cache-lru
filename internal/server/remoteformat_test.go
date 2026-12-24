@@ -8,7 +8,10 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/juev/go-cache-lru/internal/cache"
 	"github.com/juev/go-cache-lru/internal/codec"
@@ -133,17 +136,42 @@ func TestDamagedObjectsKeepRemote(t *testing.T) {
 
 // memBackend keeps objects in memory.
 type memBackend struct {
-	objects map[string][]byte
-	gets    int
+	deleteErr, touchErr error
+
+	mu                   sync.Mutex
+	objects              map[string][]byte
+	modTime              map[string]time.Time
+	gets, lists, touches int
+}
+
+func (b *memBackend) set(key string, data []byte, mod time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.objects == nil {
+		b.objects = make(map[string][]byte)
+	}
+	if b.modTime == nil {
+		b.modTime = make(map[string]time.Time)
+	}
+	b.objects[key] = data
+	b.modTime[key] = mod
+}
+
+func (b *memBackend) len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.objects)
 }
 
 func (b *memBackend) Get(_ context.Context, key string) (*storage.Object, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.gets++
 	data, ok := b.objects[key]
 	if !ok {
 		return nil, storage.ErrNotFound
 	}
-	return &storage.Object{Size: int64(len(data)), Body: io.NopCloser(bytes.NewReader(data))}, nil
+	return &storage.Object{Size: int64(len(data)), ModTime: b.modTime[key], Body: io.NopCloser(bytes.NewReader(data))}, nil
 }
 
 func (b *memBackend) Put(_ context.Context, key string, size int64, body io.Reader) error {
@@ -154,11 +182,43 @@ func (b *memBackend) Put(_ context.Context, key string, size int64, body io.Read
 	if int64(len(data)) != size {
 		return fmt.Errorf("got %d bytes, announced %d", len(data), size)
 	}
-	if b.objects == nil {
-		b.objects = make(map[string][]byte)
-	}
-	b.objects[key] = data
+	b.set(key, data, time.Now())
 	return nil
+}
+
+func (b *memBackend) List(_ context.Context, prefix string, fn func(storage.Item) error) error {
+	b.mu.Lock()
+	b.lists++
+	var items []storage.Item
+	for key, data := range b.objects {
+		if strings.HasPrefix(key, prefix) {
+			items = append(items, storage.Item{Key: key, Size: int64(len(data)), ModTime: b.modTime[key]})
+		}
+	}
+	b.mu.Unlock()
+	for _, it := range items {
+		if err := fn(it); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *memBackend) Delete(_ context.Context, key string) error {
+	if b.deleteErr != nil {
+		return b.deleteErr
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.objects, key)
+	return nil
+}
+
+func (b *memBackend) Touch(_ context.Context, key string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.touches++
+	return b.touchErr
 }
 
 func (b *memBackend) Close() error { return nil }

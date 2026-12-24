@@ -573,6 +573,17 @@ func TestRemoteTier(t *testing.T) {
 	if k.RemoteHits == 0 || k.RemoteErrors != 0 {
 		t.Fatalf("remote counters on B: %+v", k)
 	}
+
+	// A third machine keeps the remote small.
+	c := newEnv(t)
+	c.ctl = []string{"--dir=" + t.TempDir(), shared, "--remote-max-size=1MiB"}
+	out, err := c.plugin("remote-trim")
+	if err != nil || strings.Contains(out, "removed 0 entries") {
+		t.Fatalf("remote-trim: %v\n%s", err, out)
+	}
+	if out, err = c.plugin("remote-trim"); err != nil || !strings.Contains(out, "removed 0 entries") {
+		t.Fatalf("second remote-trim: %v\n%s", err, out)
+	}
 }
 
 // TestGoCommandDuringDrain starts a build while the previous daemon is

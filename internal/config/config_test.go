@@ -142,7 +142,7 @@ func TestFlagsOverrideEnv(t *testing.T) {
 
 func TestArgsRoundTrip(t *testing.T) {
 	t.Setenv("GOCACHE", t.TempDir())
-	c, err := parse(t, "--dir="+t.TempDir(), "--max-size=3G", "--target-size=2G", "--remote=file:///x", "--idle-timeout=1h", "--compression=lz4")
+	c, err := parse(t, "--dir="+t.TempDir(), "--max-size=3G", "--target-size=2G", "--remote=file:///x", "--idle-timeout=1h", "--compression=lz4", "--remote-max-size=5G")
 	if err != nil {
 		t.Fatal(err)
 	}

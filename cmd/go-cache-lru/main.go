@@ -4,7 +4,7 @@
 // Usage:
 //
 //	export GOCACHEPROG="go-cache-lru --dir=$HOME/.cache/go-lru --max-size=30GiB --target-size=25GiB"
-//	go-cache-lru [flags] serve|stats|trim|clean|stop|version
+//	go-cache-lru [flags] serve|stats|trim|clean|remote-trim|stop|version
 //
 // Flags default to GOCACHELRU_* environment variables and then to the
 // configuration file go-cache-lru.conf; run with -h for the list.
@@ -90,7 +90,7 @@ func run(args []string) error {
 		}
 		fmt.Printf("created %s\n", path)
 		return nil
-	case "stats", "trim", "clean", "stop":
+	case "stats", "trim", "clean", "remote-trim", "stop":
 		if err := adoptGoCacheProg(fs); err != nil {
 			return err
 		}
@@ -110,6 +110,8 @@ func run(args []string) error {
 		return cleanCmd(cfg, protocol.CmdTrim)
 	case "clean":
 		return cleanCmd(cfg, protocol.CmdClean)
+	case "remote-trim":
+		return cleanCmd(cfg, protocol.CmdRemoteTrim)
 	case "stop":
 		return stop(cfg, o)
 	default:
@@ -167,6 +169,8 @@ commands:
   stats    show statistics (-json, -reset, -v)
   trim     shrink the cache to the target size now
   clean    remove all entries not in use
+  remote-trim
+           shrink the remote if it is above --remote-max-size
   stop     stop the daemon gracefully (-wait)
   version  print the version
   config init

@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ErrNotFound is returned by Get for a missing object.
@@ -21,8 +22,16 @@ var ErrNotFound = errors.New("storage: object not found")
 
 // Object is a stored object.
 type Object struct {
-	Size int64
-	Body io.ReadCloser
+	Size    int64
+	ModTime time.Time
+	Body    io.ReadCloser
+}
+
+// Item is an object in a listing.
+type Item struct {
+	Key     string
+	Size    int64
+	ModTime time.Time
 }
 
 // Backend stores bytes under keys such as "v2/ab/abcdef". What they mean,
@@ -33,6 +42,14 @@ type Backend interface {
 	// Put stores size bytes of body under key, replacing an earlier object.
 	// Readers never see an incomplete object.
 	Put(ctx context.Context, key string, size int64, body io.Reader) error
+	// List calls fn for each object whose key starts with prefix, which
+	// ends in "/", until fn returns an error. The order is not defined.
+	List(ctx context.Context, prefix string, fn func(Item) error) error
+	// Delete removes an object. A missing object is not an error.
+	Delete(ctx context.Context, key string) error
+	// Touch sets the modification time of an object to now. It returns
+	// ErrNotFound for a missing object.
+	Touch(ctx context.Context, key string) error
 	// Close releases resources.
 	Close() error
 }

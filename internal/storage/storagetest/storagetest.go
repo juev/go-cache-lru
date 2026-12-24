@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/juev/go-cache-lru/internal/storage"
 )
@@ -57,6 +59,73 @@ func Run(t *testing.T, b storage.Backend) {
 	}
 	if _, err := b.Get(ctx, "v2/cd/short"); !errors.Is(err, storage.ErrNotFound) {
 		t.Errorf("incomplete object is visible: %v", err)
+	}
+
+	// Touch must move the modification time and keep the object. Some
+	// storages count in seconds.
+	before, err := b.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = before.Body.Close()
+	if d := time.Since(before.ModTime); d < -time.Minute || d > time.Minute {
+		t.Errorf("modification time %v is off by %v", before.ModTime, d)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if err := b.Touch(ctx, key); err != nil {
+		t.Fatalf("touch: %v", err)
+	}
+	after, err := b.Get(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(after.Body)
+	_ = after.Body.Close()
+	if err != nil || string(got) != "last" || !after.ModTime.After(before.ModTime) {
+		t.Fatalf("after touch: %q, %v; modified %v, before %v", got, err, after.ModTime, before.ModTime)
+	}
+
+	if err := b.Touch(ctx, "v2/ab/missing"); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("touch of a missing object: %v, want ErrNotFound", err)
+	}
+
+	for _, k := range []string{"v2/ab/ab01", "v2/ef/ef01", "other/ab/ab02"} {
+		if err := b.Put(ctx, k, int64(len(k)), strings.NewReader(k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := func(prefix string) map[string]int64 {
+		t.Helper()
+		sizes := make(map[string]int64)
+		if err := b.List(ctx, prefix, func(it storage.Item) error {
+			sizes[it.Key] = it.Size
+			if d := time.Since(it.ModTime); d < -time.Minute || d > time.Minute {
+				t.Errorf("%s: modification time %v is off by %v", it.Key, it.ModTime, d)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		return sizes
+	}
+	if got, want := list("v2/"), map[string]int64{key: 4, "v2/ab/ab01": 10, "v2/ef/ef01": 10}; !maps.Equal(got, want) {
+		t.Errorf("list: %v, want %v", got, want)
+	}
+	if got := list("missing/"); len(got) != 0 {
+		t.Errorf("list of a missing prefix: %v", got)
+	}
+	stop := errors.New("stop")
+	if err := b.List(ctx, "v2/", func(storage.Item) error { return stop }); !errors.Is(err, stop) {
+		t.Errorf("list returned %v, want the error of the callback", err)
+	}
+
+	for range 2 { // the second time it is already gone
+		if err := b.Delete(ctx, key); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+	}
+	if _, err := b.Get(ctx, key); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("get after delete: %v, want ErrNotFound", err)
 	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)

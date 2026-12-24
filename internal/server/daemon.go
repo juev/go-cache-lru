@@ -131,6 +131,7 @@ func Run(ctx context.Context, cfg config.Config, lockWait time.Duration, logf fu
 		Cache:         c,
 		Remote:        backend,
 		Compression:   cfg.Compression,
+		RemoteMaxSize: cfg.RemoteMaxSize,
 		IdleTimeout:   cfg.IdleTimeout,
 		DrainTimeout:  cfg.DrainTimeout,
 		Executable:    exe,

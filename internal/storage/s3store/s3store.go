@@ -20,6 +20,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -80,7 +81,7 @@ func (s *Store) Get(ctx context.Context, key string) (*storage.Object, error) {
 		_ = obj.Close()
 		return nil, notFound(err)
 	}
-	return &storage.Object{Size: info.Size, Body: obj}, nil
+	return &storage.Object{Size: info.Size, ModTime: info.LastModified, Body: obj}, nil
 }
 
 func notFound(err error) error {
@@ -96,6 +97,45 @@ func (s *Store) Put(ctx context.Context, key string, size int64, body io.Reader)
 		ContentType: "application/octet-stream",
 	})
 	return err
+}
+
+// List implements storage.Backend.
+func (s *Store) List(ctx context.Context, prefix string, fn func(storage.Item) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // ends the listing when fn fails
+	root := ""
+	if s.prefix != "" {
+		root = s.prefix + "/"
+	}
+	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: root + prefix, Recursive: true}) {
+		if obj.Err != nil {
+			return obj.Err
+		}
+		if err := fn(storage.Item{Key: strings.TrimPrefix(obj.Key, root), Size: obj.Size, ModTime: obj.LastModified}); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// Delete implements storage.Backend.
+func (s *Store) Delete(ctx context.Context, key string) error {
+	err := s.client.RemoveObject(ctx, s.bucket, s.key(key), minio.RemoveObjectOptions{})
+	if errors.Is(notFound(err), storage.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// Touch implements storage.Backend. S3 sets the modification time when an
+// object is copied onto itself, and allows that only with new metadata.
+func (s *Store) Touch(ctx context.Context, key string) error {
+	_, err := s.client.CopyObject(ctx, minio.CopyDestOptions{
+		Bucket: s.bucket, Object: s.key(key),
+		ReplaceMetadata: true,
+		UserMetadata:    map[string]string{"Used": strconv.FormatInt(time.Now().Unix(), 10)},
+	}, minio.CopySrcOptions{Bucket: s.bucket, Object: s.key(key)})
+	return notFound(err)
 }
 
 // Close implements storage.Backend.

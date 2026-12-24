@@ -30,6 +30,7 @@ var settings = map[string]string{
 	"target-size":      EnvTargetSize,
 	"compression":      EnvCompression,
 	"remote":           EnvRemote,
+	"remote-max-size":  EnvRemoteMax,
 	"socket":           EnvSocket,
 	"idle-timeout":     EnvIdleTimeout,
 	"shutdown-timeout": EnvDrainTimeout,
@@ -57,6 +58,10 @@ const template = `# Configuration of go-cache-lru, see
 
 # Remote storage shared by several machines. Default: none.
 #remote = s3://my-bucket/go-cache?region=eu-central-1
+
+# Delete the least recently used remote objects above this size; 0 means
+# never. One machine with this setting is enough.
+#remote-max-size = 0
 
 # Daemon socket. Default: gocacheprog/daemon.sock in the cache directory.
 #socket = ~/.cache/go-lru/gocacheprog/daemon.sock

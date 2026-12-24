@@ -36,6 +36,7 @@ const (
 	CmdStatsFull  Cmd = "x-stats-full" // stats with the cache breakdown
 	CmdClean      Cmd = "x-clean"
 	CmdTrim       Cmd = "x-trim"
+	CmdRemoteTrim Cmd = "x-remote-trim" // shrink the remote to its limit
 	CmdShutdown   Cmd = "x-shutdown"
 )
 

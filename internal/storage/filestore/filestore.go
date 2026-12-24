@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/juev/go-cache-lru/internal/storage"
 )
@@ -22,6 +25,11 @@ func init() {
 		return New(urlPath(u.Path))
 	})
 }
+
+const (
+	tempPrefix = ".tmp-"
+	staleTemp  = 24 * time.Hour
+)
 
 // Store keeps each object in a file named by its key. Files are written to
 // a temp name and renamed, so readers never see partial objects.
@@ -58,7 +66,7 @@ func (s *Store) Get(_ context.Context, key string) (*storage.Object, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	return &storage.Object{Size: info.Size(), Body: f}, nil
+	return &storage.Object{Size: info.Size(), ModTime: info.ModTime(), Body: f}, nil
 }
 
 // Put implements storage.Backend.
@@ -76,8 +84,60 @@ func (s *Store) Put(_ context.Context, key string, size int64, body io.Reader) e
 	})
 }
 
+// List implements storage.Backend. It also removes temp files that a
+// crashed writer left behind.
+func (s *Store) List(ctx context.Context, prefix string, fn func(storage.Item) error) error {
+	return filepath.WalkDir(s.path(prefix), func(p string, d fs.DirEntry, err error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		var info fs.FileInfo
+		if err == nil && !d.IsDir() {
+			info, err = d.Info()
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // nothing stored yet, or deleted meanwhile
+		}
+		if err != nil || info == nil {
+			return err
+		}
+		if strings.HasPrefix(d.Name(), tempPrefix) {
+			if time.Since(info.ModTime()) > staleTemp {
+				_ = os.Remove(p)
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(s.root, p)
+		if err != nil {
+			return err
+		}
+		return fn(storage.Item{Key: filepath.ToSlash(rel), Size: info.Size(), ModTime: info.ModTime()})
+	})
+}
+
+// Delete implements storage.Backend.
+func (s *Store) Delete(_ context.Context, key string) error {
+	err := os.Remove(s.path(key))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// Touch implements storage.Backend.
+func (s *Store) Touch(_ context.Context, key string) error {
+	now := time.Now()
+	err := os.Chtimes(s.path(key), now, now)
+	if errors.Is(err, os.ErrNotExist) {
+		return storage.ErrNotFound
+	}
+	return err
+}
+
+// writeAtomic writes a temp file and renames it to path, so that readers on
+// other machines see either the old object or the complete new one.
 func writeAtomic(path string, write func(io.Writer) error) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-")
+	f, err := os.CreateTemp(filepath.Dir(path), tempPrefix)
 	if err != nil {
 		return err
 	}

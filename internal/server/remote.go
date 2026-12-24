@@ -43,17 +43,27 @@ type remote struct {
 	getTimeout time.Duration
 	slots      chan struct{}
 	gets, puts breaker
+
+	maxSize    int64     // trim above this; 0 never
+	nextTrim   time.Time // used by Serve only
+	trims      sync.WaitGroup
+	trimCtx    context.Context
+	cancelTrim context.CancelFunc
 }
 
+// upload is a request to the remote that no build waits for.
 type upload struct {
 	action, output []byte
 	size           int64
+	touch          bool // only mark the remote object as used
 }
 
+// newRemote starts the upload workers. Stop them with close.
 func newRemote(b storage.Backend, c *cache.Cache, m codec.Method, logf func(string, ...any)) *remote {
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &remote{b: b, c: c, method: m, logf: logf, queue: make(chan upload, uploadQueue), ctx: ctx, cancel: cancel,
 		getTimeout: remoteGetTimeout, slots: make(chan struct{}, maxGets)}
+	r.trimCtx, r.cancelTrim = context.WithCancel(ctx)
 	for range uploadWorkers {
 		r.wg.Add(1)
 		go r.uploader()
@@ -134,10 +144,15 @@ func (r *remote) download(l *cache.Lease, action []byte) (e cache.Entry, remoteE
 	}
 	defer func() { _ = o.body.Close() }()
 	e, err = r.c.Put(l, action, o.output, o.size, io.LimitReader(o.body, o.size+1))
+	if mod := res.obj.ModTime; err == nil && !mod.IsZero() && time.Since(mod) > touchAfter {
+		r.queueUpload(upload{action: action, touch: true})
+	}
 	return e, src.err, err
 }
 
-// errReader remembers the error that ended r.
+// errReader remembers the error that ended r. It tells a remote that broke
+// off from an object that is damaged: only the former counts as a failure of
+// the remote.
 type errReader struct {
 	r   io.Reader
 	err error
@@ -166,20 +181,33 @@ func (r *remote) record(b *breaker, what string, err error) {
 // enqueue schedules an upload. When the queue is full the object is
 // skipped: the remote is a cache too.
 func (r *remote) enqueue(action []byte, e cache.Entry) {
+	r.queueUpload(upload{action: action, output: e.OutputID, size: e.Size})
+}
+
+// queueUpload adds u to the queue or, if it is full, counts an error.
+func (r *remote) queueUpload(u upload) {
 	select {
-	case r.queue <- upload{action: action, output: e.OutputID, size: e.Size}:
+	case r.queue <- u:
 	default:
 		r.c.Counters().RemoteErrors.Add(1)
 	}
 }
 
+// uploader works on the queue until close.
 func (r *remote) uploader() {
 	defer r.wg.Done()
 	for u := range r.queue {
+		if u.touch {
+			r.touch(u.action)
+			continue
+		}
 		r.upload(u)
 	}
 }
 
+// upload sends an object. It asks the breaker twice: before the compression,
+// to save that work while the remote is down, and right before the request,
+// because only an allowed request may report its outcome.
 func (r *remote) upload(u upload) {
 	k := r.c.Counters()
 	if r.puts.paused(time.Now()) {
@@ -213,12 +241,30 @@ func (r *remote) upload(u upload) {
 	k.RemotePuts.Add(1)
 }
 
+// touch marks an object as used, so that trimming keeps it.
+func (r *remote) touch(action []byte) {
+	if !r.puts.allow(time.Now()) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, r.getTimeout)
+	defer cancel()
+	err := r.b.Touch(ctx, remoteKey(action))
+	r.record(&r.puts, "uploads", err)
+	// Another machine may have trimmed the object since the download.
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		r.c.Counters().RemoteErrors.Add(1)
+		r.logf("remote touch %x: %v", action, err)
+	}
+}
+
 // close flushes queued uploads for up to timeout, then abandons the rest.
 func (r *remote) close(timeout time.Duration) {
+	r.cancelTrim()
 	close(r.queue)
 	done := make(chan struct{})
 	go func() {
 		r.wg.Wait()
+		r.trims.Wait()
 		close(done)
 	}()
 	select {
