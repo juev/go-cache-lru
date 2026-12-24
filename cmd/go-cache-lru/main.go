@@ -6,8 +6,8 @@
 //	export GOCACHEPROG="go-cache-lru --dir=$HOME/.cache/go-lru --max-size=30GiB --target-size=25GiB"
 //	go-cache-lru [flags] serve|stats|trim|clean|stop|version
 //
-// Flags default to GOCACHELRU_* environment variables; run with -h for the
-// list.
+// Flags default to GOCACHELRU_* environment variables and then to the
+// configuration file go-cache-lru.conf; run with -h for the list.
 package main
 
 import (
@@ -62,9 +62,12 @@ func run(args []string) error {
 		fmt.Println(server.Version())
 		return nil
 	}
-	cmd := fs.Arg(0)
-	if fs.NArg() > 1 {
-		if err := fs.Parse(fs.Args()[1:]); err != nil {
+	cmd, words := fs.Arg(0), 1
+	if cmd == "config" && fs.Arg(1) == "init" {
+		cmd, words = "config init", 2
+	}
+	if fs.NArg() > words {
+		if err := fs.Parse(fs.Args()[words:]); err != nil {
 			return err
 		}
 		if fs.NArg() > 0 {
@@ -77,6 +80,13 @@ func run(args []string) error {
 		return nil
 	case "help":
 		usage(os.Stdout, fs)
+		return nil
+	case "config init":
+		path, err := config.WriteTemplate()
+		if err != nil {
+			return err
+		}
+		fmt.Printf("created %s\n", path)
 		return nil
 	case "stats", "trim", "clean", "stop":
 		if err := adoptGoCacheProg(fs); err != nil {
@@ -157,9 +167,11 @@ commands:
   clean    remove all entries not in use
   stop     stop the daemon gracefully (-wait)
   version  print the version
+  config init
+           create a configuration file to edit
 
-flags:
 `)
+	_, _ = fmt.Fprintf(w, "configuration files:\n  %s\n\nflags:\n", strings.Join(config.Paths(), "\n  "))
 	fs.SetOutput(w)
 	fs.PrintDefaults()
 }

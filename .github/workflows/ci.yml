@@ -20,6 +20,8 @@ jobs:
         with:
           go-version: stable
       - run: go vet ./...
-      - run: go test -race ./...
+      # The end-to-end tests take about 10 minutes on Windows, which is the
+      # default limit.
+      - run: go test -race -timeout 20m ./...
         env:
           GOFLAGS: -trimpath

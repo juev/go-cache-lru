@@ -6,7 +6,8 @@
 //
 //	xx/<output>-pd         object body, shared by all actions with this output
 //	ff/.gocacheprog        sentinel that disappears on "go clean -cache"
-//	                       (kept in GOCACHE when the cache lives elsewhere)
+//	                       (kept in GOCACHE when the cache lives elsewhere,
+//	                       with a marker at its top that a clean leaves)
 //	gocacheprog/index.db   SQLite index: action -> output, size, put and
 //	                       access times
 //	gocacheprog/           other daemon state: temp files, stats, lock, socket

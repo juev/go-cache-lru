@@ -45,6 +45,9 @@ type Options struct {
 	// If that moment does not come within DrainTimeout, it shuts down as
 	// on Shutdown. Empty disables the check.
 	Executable string
+	// ConfigChanged, if set, reports whether the settings are out of date.
+	// That is handled like a replaced Executable.
+	ConfigChanged func() bool
 	// Update, if set, runs in the background while the server accepts
 	// connections. Serve cancels its context as soon as shutdown starts
 	// and waits for it to return.
@@ -64,7 +67,7 @@ type Server struct {
 	shutdown     chan struct{} // closed to request shutdown
 	shutdownOnce sync.Once
 	activity     chan struct{} // a go command session started or ended
-	upgrade      chan struct{} // closed when the binary is found replaced
+	upgrade      chan struct{} // closed when the binary or a setting is found changed
 
 	mu        sync.Mutex
 	conns     map[net.Conn]struct{}
@@ -113,13 +116,25 @@ func (s *Server) shutdownLocked() {
 	s.shutdownOnce.Do(func() { close(s.shutdown) })
 }
 
+// outdated returns what makes this daemon outdated: its binary or the
+// configuration. It returns "" while the daemon is current.
+func (s *Server) outdated() string {
+	switch {
+	case s.exe.replaced():
+		return s.exe.path
+	case s.opts.ConfigChanged != nil && s.opts.ConfigChanged():
+		return "the configuration file"
+	}
+	return ""
+}
+
 // startUpgrade makes the server exit when its last connection ends. Exiting
 // right away would make every go command started during the drain wait for
 // it: the new daemon cannot open the directory until the old one is gone.
-func (s *Server) startUpgrade() {
+func (s *Server) startUpgrade(what string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.logf("%s was replaced, exiting when no go command is running (at most in %v)", s.exe.path, s.opts.DrainTimeout)
+	s.logf("%s changed, exiting when no go command is running (at most in %v)", what, s.opts.DrainTimeout)
 	s.upgrading = true
 	close(s.upgrade)
 	// The connection that noticed may have ended already.
@@ -137,7 +152,7 @@ func (s *Server) exitIfUnused() {
 		return // already draining
 	default:
 	}
-	s.logf("no go command is running, exiting for the new binary")
+	s.logf("no go command is running, exiting for a new daemon")
 	s.shutdownLocked()
 }
 
@@ -181,9 +196,11 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			go s.handle(conn)
 			// Checked per connection rather than on a timer, so an idle
 			// daemon does not wake up for it.
-			if !noticed && s.exe.replaced() {
-				noticed = true
-				s.startUpgrade()
+			if !noticed {
+				if what := s.outdated(); what != "" {
+					noticed = true
+					s.startUpgrade(what)
+				}
 			}
 		}
 	}()

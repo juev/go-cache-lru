@@ -1,6 +1,7 @@
 // Package config resolves settings shared by the daemon and its clients.
 // Settings come from flags, which default to GOCACHELRU_* environment
-// variables. A client passes its resolved settings to the daemon it spawns.
+// variables and then to configuration files. A client passes its resolved
+// settings to the daemon it spawns.
 package config
 
 import (
@@ -31,6 +32,11 @@ const (
 	EnvUpdateEvery  = "GOCACHELRU_UPDATE_INTERVAL"
 )
 
+// EnvFilesID passes Config.FilesID from a client to the daemon it starts. It
+// is not a setting: the daemon gets its settings as flags and cannot tell by
+// itself which version of the files they came from.
+const EnvFilesID = "GOCACHELRU_FILES_ID"
+
 // DefaultDrainTimeout is the default for --shutdown-timeout.
 const DefaultDrainTimeout = time.Minute
 
@@ -53,6 +59,7 @@ type Config struct {
 	DrainTimeout   time.Duration // how long shutdown waits for active sessions
 	AutoUpdate     bool          // the daemon installs new releases
 	UpdateInterval time.Duration // how often the daemon looks for one
+	FilesID        string        // contents of the configuration files these settings came from
 }
 
 // StateDir is where the daemon keeps its lock, log and statistics.
@@ -68,43 +75,38 @@ func (c Config) SpawnLockPath() string { return filepath.Join(c.StateDir(), "spa
 func (c Config) LogPath() string { return filepath.Join(c.StateDir(), "daemon.log") }
 
 // Flags holds the raw command-line settings. Each flag defaults to its
-// environment variable, so flags win over the environment.
+// environment variable and then to the configuration files, so flags win
+// over the environment and the environment over the files.
 type Flags struct {
 	dir, maxSize, targetSize, remote, socket string
 	idle, drain, updateEvery                 time.Duration
 	autoUpdate                               bool
-	envErr                                   error
+	filesID                                  string
+	defErr                                   error // from the environment or a file
 }
 
 // Register adds the configuration flags to fs.
 func Register(fs *flag.FlagSet) *Flags {
 	f := new(Flags)
-	fs.StringVar(&f.dir, "dir", os.Getenv(EnvDir), "cache `directory` (default: GOCACHE) ["+EnvDir+"]")
-	fs.StringVar(&f.maxSize, "max-size", envOr(EnvMaxSize, "30GiB"), "evict when the cache grows above this `size` ["+EnvMaxSize+"]")
-	fs.StringVar(&f.targetSize, "target-size", envOr(EnvTargetSize, "25GiB"), "size to shrink the cache to on eviction ["+EnvTargetSize+"]")
-	fs.StringVar(&f.remote, "remote", os.Getenv(EnvRemote), "optional remote storage `URL` (file://..., s3://...) ["+EnvRemote+"]")
-	fs.StringVar(&f.socket, "socket", os.Getenv(EnvSocket), "daemon socket `path` (default: <dir>/gocacheprog/daemon.sock) ["+EnvSocket+"]")
-	var err error
-	f.idle, err = durationEnv(EnvIdleTimeout, 0)
-	f.envErr = errors.Join(f.envErr, err)
-	f.drain, err = durationEnv(EnvDrainTimeout, DefaultDrainTimeout)
-	f.envErr = errors.Join(f.envErr, err)
-	fs.DurationVar(&f.idle, "idle-timeout", f.idle, "stop the daemon after this long without go commands, 0 never ["+EnvIdleTimeout+"]")
-	fs.DurationVar(&f.drain, "shutdown-timeout", f.drain, "how long shutdown waits for running go commands ["+EnvDrainTimeout+"]")
-	f.autoUpdate, err = boolEnv(EnvAutoUpdate)
-	f.envErr = errors.Join(f.envErr, err)
-	f.updateEvery, err = durationEnv(EnvUpdateEvery, DefaultUpdateInterval)
-	f.envErr = errors.Join(f.envErr, err)
-	fs.BoolVar(&f.autoUpdate, "auto-update", f.autoUpdate, "let the daemon install new releases from GitHub ["+EnvAutoUpdate+"]")
-	fs.DurationVar(&f.updateEvery, "update-interval", f.updateEvery, "how often the daemon looks for a new release ["+EnvUpdateEvery+"]")
+	d := loadDefaults()
+	fs.StringVar(&f.dir, "dir", d.string("dir"), "cache `directory` (default: GOCACHE) ["+EnvDir+"]")
+	fs.StringVar(&f.maxSize, "max-size", d.size("max-size", "30GiB"), "evict when the cache grows above this `size` ["+EnvMaxSize+"]")
+	fs.StringVar(&f.targetSize, "target-size", d.size("target-size", "25GiB"), "size to shrink the cache to on eviction ["+EnvTargetSize+"]")
+	fs.StringVar(&f.remote, "remote", d.string("remote"), "optional remote storage `URL` (file://..., s3://...) ["+EnvRemote+"]")
+	fs.StringVar(&f.socket, "socket", d.string("socket"), "daemon socket `path` (default: <dir>/gocacheprog/daemon.sock) ["+EnvSocket+"]")
+	fs.DurationVar(&f.idle, "idle-timeout", d.duration("idle-timeout", 0), "stop the daemon after this long without go commands, 0 never ["+EnvIdleTimeout+"]")
+	fs.DurationVar(&f.drain, "shutdown-timeout", d.duration("shutdown-timeout", DefaultDrainTimeout), "how long shutdown waits for running go commands ["+EnvDrainTimeout+"]")
+	fs.BoolVar(&f.autoUpdate, "auto-update", d.bool("auto-update"), "let the daemon install new releases from GitHub ["+EnvAutoUpdate+"]")
+	fs.DurationVar(&f.updateEvery, "update-interval", d.duration("update-interval", DefaultUpdateInterval), "how often the daemon looks for a new release ["+EnvUpdateEvery+"]")
+	f.filesID, f.defErr = d.id, d.err
 	return f
 }
 
 // Resolve validates the flags and fills in defaults.
 func (f *Flags) Resolve() (Config, error) {
 	var c Config
-	if f.envErr != nil {
-		return c, f.envErr
+	if f.defErr != nil {
+		return c, f.defErr
 	}
 	var err error
 	c.GoCache, err = goCacheDir(f.dir == "")
@@ -136,6 +138,7 @@ func (f *Flags) Resolve() (Config, error) {
 	if f.updateEvery < MinUpdateInterval {
 		return c, fmt.Errorf("--update-interval (%v) must be at least %v", f.updateEvery, MinUpdateInterval)
 	}
+	c.FilesID = f.filesID
 	c.AutoUpdate = f.autoUpdate
 	c.UpdateInterval = f.updateEvery
 	c.Socket = expandHome(f.socket)
@@ -215,13 +218,6 @@ func splitQuoted(s string) ([]string, error) {
 	}
 }
 
-func envOr(name, def string) string {
-	if v := os.Getenv(name); v != "" {
-		return v
-	}
-	return def
-}
-
 func expandHome(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -265,30 +261,6 @@ func defaultSocket(stateDir string) string {
 	}
 	sum := sha256.Sum256([]byte(stateDir))
 	return filepath.Join(os.TempDir(), fmt.Sprintf("gocachelru-%d-%x.sock", os.Getuid(), sum[:6]))
-}
-
-func durationEnv(name string, def time.Duration) (time.Duration, error) {
-	v := os.Getenv(name)
-	if v == "" {
-		return def, nil
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", name, err)
-	}
-	return d, nil
-}
-
-func boolEnv(name string) (bool, error) {
-	v := os.Getenv(name)
-	if v == "" {
-		return false, nil
-	}
-	b, err := strconv.ParseBool(v)
-	if err != nil {
-		return false, fmt.Errorf("%s: invalid boolean %q", name, v)
-	}
-	return b, nil
 }
 
 var sizeUnits = []struct {
