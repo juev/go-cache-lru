@@ -19,19 +19,20 @@ import (
 // ErrNotFound is returned by Get for a missing object.
 var ErrNotFound = errors.New("storage: object not found")
 
-// Object is a stored cache object.
+// Object is a stored object.
 type Object struct {
-	OutputID []byte
-	Size     int64
-	Body     io.ReadCloser
+	Size int64
+	Body io.ReadCloser
 }
 
-// Backend stores objects by action ID.
+// Backend stores bytes under keys such as "v2/ab/abcdef". What they mean,
+// including compression, is up to the caller.
 type Backend interface {
-	// Get returns the object stored under actionID or ErrNotFound.
-	Get(ctx context.Context, actionID []byte) (*Object, error)
-	// Put stores size bytes of body under actionID.
-	Put(ctx context.Context, actionID, outputID []byte, size int64, body io.Reader) error
+	// Get returns the object stored under key or ErrNotFound.
+	Get(ctx context.Context, key string) (*Object, error)
+	// Put stores size bytes of body under key, replacing an earlier object.
+	// Readers never see an incomplete object.
+	Put(ctx context.Context, key string, size int64, body io.Reader) error
 	// Close releases resources.
 	Close() error
 }

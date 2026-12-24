@@ -13,7 +13,6 @@ package s3store
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -34,13 +33,7 @@ func init() {
 	})
 }
 
-const (
-	metaOutputID = "Outputid" // canonical form of X-Amz-Meta-Outputid
-	metaSize     = "Size"
-)
-
-// Store keeps each object at "<prefix>/<aa>/<action>" with the output ID
-// and size in object metadata.
+// Store keeps each object at "<prefix>/<key>".
 type Store struct {
 	client *minio.Client
 	bucket string
@@ -74,17 +67,11 @@ func Open(ctx context.Context, u *url.URL) (*Store, error) {
 	return &Store{client: client, bucket: u.Host, prefix: strings.Trim(u.Path, "/")}, nil
 }
 
-func (s *Store) key(actionID []byte) string {
-	a := hex.EncodeToString(actionID)
-	return path.Join(s.prefix, a[:2], a)
-}
+func (s *Store) key(key string) string { return path.Join(s.prefix, key) }
 
 // Get implements storage.Backend.
-func (s *Store) Get(ctx context.Context, actionID []byte) (*storage.Object, error) {
-	if len(actionID) == 0 {
-		return nil, storage.ErrNotFound
-	}
-	obj, err := s.client.GetObject(ctx, s.bucket, s.key(actionID), minio.GetObjectOptions{})
+func (s *Store) Get(ctx context.Context, key string) (*storage.Object, error) {
+	obj, err := s.client.GetObject(ctx, s.bucket, s.key(key), minio.GetObjectOptions{})
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -93,12 +80,7 @@ func (s *Store) Get(ctx context.Context, actionID []byte) (*storage.Object, erro
 		_ = obj.Close()
 		return nil, notFound(err)
 	}
-	out, err := hex.DecodeString(info.UserMetadata[metaOutputID])
-	if err != nil || len(out) == 0 {
-		_ = obj.Close()
-		return nil, fmt.Errorf("s3 storage: object %s has no output ID", s.key(actionID))
-	}
-	return &storage.Object{OutputID: out, Size: info.Size, Body: obj}, nil
+	return &storage.Object{Size: info.Size, Body: obj}, nil
 }
 
 func notFound(err error) error {
@@ -108,19 +90,10 @@ func notFound(err error) error {
 	return err
 }
 
-// Put implements storage.Backend. Empty objects are not uploaded: the
-// client would send them without a Content-Length, and they are free to
-// rebuild anyway.
-func (s *Store) Put(ctx context.Context, actionID, outputID []byte, size int64, body io.Reader) error {
-	if size == 0 {
-		return nil
-	}
-	_, err := s.client.PutObject(ctx, s.bucket, s.key(actionID), body, size, minio.PutObjectOptions{
+// Put implements storage.Backend.
+func (s *Store) Put(ctx context.Context, key string, size int64, body io.Reader) error {
+	_, err := s.client.PutObject(ctx, s.bucket, s.key(key), body, size, minio.PutObjectOptions{
 		ContentType: "application/octet-stream",
-		UserMetadata: map[string]string{
-			metaOutputID: hex.EncodeToString(outputID),
-			metaSize:     strconv.FormatInt(size, 10),
-		},
 	})
 	return err
 }

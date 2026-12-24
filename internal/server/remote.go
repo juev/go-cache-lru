@@ -1,13 +1,16 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/juev/go-cache-lru/internal/cache"
+	"github.com/juev/go-cache-lru/internal/codec"
 	"github.com/juev/go-cache-lru/internal/storage"
 )
 
@@ -31,6 +34,7 @@ const (
 type remote struct {
 	b          storage.Backend
 	c          *cache.Cache
+	method     codec.Method // for uploads
 	logf       func(string, ...any)
 	queue      chan upload
 	wg         sync.WaitGroup
@@ -46,9 +50,9 @@ type upload struct {
 	size           int64
 }
 
-func newRemote(b storage.Backend, c *cache.Cache, logf func(string, ...any)) *remote {
+func newRemote(b storage.Backend, c *cache.Cache, m codec.Method, logf func(string, ...any)) *remote {
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &remote{b: b, c: c, logf: logf, queue: make(chan upload, uploadQueue), ctx: ctx, cancel: cancel,
+	r := &remote{b: b, c: c, method: m, logf: logf, queue: make(chan upload, uploadQueue), ctx: ctx, cancel: cancel,
 		getTimeout: remoteGetTimeout, slots: make(chan struct{}, maxGets)}
 	for range uploadWorkers {
 		r.wg.Add(1)
@@ -103,7 +107,7 @@ func (r *remote) download(l *cache.Lease, action []byte) (e cache.Entry, remoteE
 	defer func() { _ = pr.Close() }() // ends the copy below
 	go func() {
 		defer func() { <-r.slots }()
-		obj, err := r.b.Get(ctx, action)
+		obj, err := r.b.Get(ctx, remoteKey(action))
 		got <- result{obj, err}
 		if err != nil {
 			return
@@ -123,9 +127,14 @@ func (r *remote) download(l *cache.Lease, action []byte) (e cache.Entry, remoteE
 	}
 	stop := context.AfterFunc(ctx, func() { _ = pw.CloseWithError(ctx.Err()) })
 	defer stop()
-	body := &errReader{r: pr}
-	e, err = r.c.Put(l, action, res.obj.OutputID, res.obj.Size, body)
-	return e, body.err, err
+	src := &errReader{r: pr}
+	o, err := decodeRemote(src)
+	if err != nil {
+		return e, src.err, err
+	}
+	defer func() { _ = o.body.Close() }()
+	e, err = r.c.Put(l, action, o.output, o.size, io.LimitReader(o.body, o.size+1))
+	return e, src.err, err
 }
 
 // errReader remembers the error that ended r.
@@ -173,25 +182,28 @@ func (r *remote) uploader() {
 
 func (r *remote) upload(u upload) {
 	k := r.c.Counters()
-	// An open file stays readable even if eviction unlinks it meanwhile.
-	f, method, err := r.c.OpenObject(u.output)
-	if err != nil {
+	if r.puts.paused(time.Now()) {
+		k.RemoteErrors.Add(1)
+		return
+	}
+	p, err := r.c.OpenPacked(u.output, r.method)
+	if errors.Is(err, os.ErrNotExist) {
 		return // evicted before upload
 	}
-	defer func() { _ = f.Close() }()
-	body, err := method.NewReader(f)
 	if err != nil {
+		k.RemoteErrors.Add(1)
 		r.logf("remote put %x: %v", u.action, err)
 		return
 	}
-	defer func() { _ = body.Close() }()
+	defer func() { _ = p.Close() }()
 	if !r.puts.allow(time.Now()) {
 		k.RemoteErrors.Add(1)
 		return
 	}
+	header := remoteHeader(u.output, u.size, p.Method)
 	ctx, cancel := context.WithTimeout(r.ctx, remotePutTimeout)
 	defer cancel()
-	err = r.b.Put(ctx, u.action, u.output, u.size, body)
+	err = r.b.Put(ctx, remoteKey(u.action), int64(len(header))+p.Size, io.MultiReader(bytes.NewReader(header), p))
 	r.record(&r.puts, "uploads", err)
 	if err != nil {
 		k.RemoteErrors.Add(1)

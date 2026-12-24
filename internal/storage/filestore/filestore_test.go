@@ -13,5 +13,5 @@ func TestStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storagetest.Run(t, b, false)
+	storagetest.Run(t, b)
 }

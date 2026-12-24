@@ -4,15 +4,12 @@ package filestore
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"github.com/juev/go-cache-lru/internal/storage"
 )
@@ -26,9 +23,8 @@ func init() {
 	})
 }
 
-// Store keeps each object as "<aa>/<action>" with a "<action>.meta"
-// sidecar holding the output ID and size. Files are written to a temp name
-// and renamed, so readers never see partial objects.
+// Store keeps each object in a file named by its key. Files are written to
+// a temp name and renamed, so readers never see partial objects.
 type Store struct {
 	root string
 }
@@ -44,67 +40,38 @@ func New(dir string) (*Store, error) {
 	return &Store{root: dir}, nil
 }
 
-func (s *Store) path(actionID []byte) string {
-	a := hex.EncodeToString(actionID)
-	return filepath.Join(s.root, a[:2], a)
+func (s *Store) path(key string) string {
+	return filepath.Join(s.root, filepath.FromSlash(key))
 }
 
 // Get implements storage.Backend.
-func (s *Store) Get(_ context.Context, actionID []byte) (*storage.Object, error) {
-	if len(actionID) == 0 {
-		return nil, storage.ErrNotFound
-	}
-	p := s.path(actionID)
-	meta, err := os.ReadFile(p + ".meta")
+func (s *Store) Get(_ context.Context, key string) (*storage.Object, error) {
+	f, err := os.Open(s.path(key))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, storage.ErrNotFound
 	}
 	if err != nil {
 		return nil, err
 	}
-	f := strings.Fields(string(meta))
-	if len(f) != 2 {
-		return nil, fmt.Errorf("file storage: malformed %s.meta", p)
-	}
-	out, err := hex.DecodeString(f[0])
+	info, err := f.Stat()
 	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
-	size, err := strconv.ParseInt(f[1], 10, 64)
-	if err != nil {
-		return nil, err
-	}
-	body, err := os.Open(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, storage.ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &storage.Object{OutputID: out, Size: size, Body: body}, nil
+	return &storage.Object{Size: info.Size(), Body: f}, nil
 }
 
-// Put implements storage.Backend. The body goes first and the sidecar
-// last, so a reader that finds the sidecar finds a matching body.
-func (s *Store) Put(_ context.Context, actionID, outputID []byte, size int64, body io.Reader) error {
-	if len(actionID) == 0 {
-		return errors.New("file storage: empty action ID")
-	}
-	p := s.path(actionID)
+// Put implements storage.Backend.
+func (s *Store) Put(_ context.Context, key string, size int64, body io.Reader) error {
+	p := s.path(key)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	if err := writeAtomic(p, func(w io.Writer) error {
+	return writeAtomic(p, func(w io.Writer) error {
 		n, err := io.Copy(w, body)
 		if err == nil && n != size {
 			err = fmt.Errorf("body is %d bytes, want %d", n, size)
 		}
-		return err
-	}); err != nil {
-		return err
-	}
-	return writeAtomic(p+".meta", func(w io.Writer) error {
-		_, err := fmt.Fprintf(w, "%x %d\n", outputID, size)
 		return err
 	})
 }

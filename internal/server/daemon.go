@@ -130,6 +130,7 @@ func Run(ctx context.Context, cfg config.Config, lockWait time.Duration, logf fu
 	srv := New(Options{
 		Cache:         c,
 		Remote:        backend,
+		Compression:   cfg.Compression,
 		IdleTimeout:   cfg.IdleTimeout,
 		DrainTimeout:  cfg.DrainTimeout,
 		Executable:    exe,

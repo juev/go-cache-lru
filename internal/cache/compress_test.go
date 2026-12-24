@@ -5,10 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -297,24 +298,47 @@ func TestGetDuringCompression(t *testing.T) {
 	checkSize(t, c)
 }
 
-// TestOpenObject reads an object for upload in both forms.
-func TestOpenObject(t *testing.T) {
+// TestOpenPacked opens objects for upload in every form they can have.
+func TestOpenPacked(t *testing.T) {
 	c := openCompressed(t, t.TempDir(), 1<<30, 1000, codec.Zstd)
-	fill(t, c, 1, body)
-	out := sha256.Sum256(body(0, objSize))
-	for _, want := range []codec.Method{codec.None, codec.Zstd} {
-		f, m, err := c.OpenObject(out[:])
-		if err != nil || m != want {
-			t.Fatalf("method %q, %v; want %q", m, err, want)
+	l := c.NewLease()
+	put(t, c, l, action(0), body(0, objSize))
+	put(t, c, l, action(1), randomBody(1, objSize))
+	l.Release()
+	check := func(b []byte, m, want codec.Method) {
+		t.Helper()
+		out := sha256.Sum256(b)
+		p, err := c.OpenPacked(out[:], m)
+		if err != nil || p.Method != want {
+			t.Fatalf("method %v, %v; want %s", p, err, want)
 		}
-		if strings.HasSuffix(f.Name(), suffixes[codec.None]) != (want == codec.None) {
-			t.Errorf("opened %s for method %s", f.Name(), want)
+		info, err := p.Stat()
+		if err != nil || info.Size() != p.Size {
+			t.Fatalf("size %d, file has %d, %v", p.Size, info.Size(), err)
 		}
-		_ = f.Close()
-		c.compressCold(context.Background(), 0)
+		r, err := p.Method.NewReader(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := io.ReadAll(r); err != nil || !bytes.Equal(got, b) {
+			t.Fatalf("read %d of %d bytes: %v", len(got), len(b), err)
+		}
+		_ = r.Close()
+		if err := p.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(body(0, objSize), codec.None, codec.None)
+	check(body(0, objSize), codec.LZ4, codec.LZ4)
+	check(randomBody(1, objSize), codec.Zstd, codec.None)
+	c.compressCold(context.Background(), 0)
+	check(body(0, objSize), codec.LZ4, codec.Zstd) // sent as stored
+	if left, _ := os.ReadDir(c.tmpDir); len(left) != 0 {
+		t.Errorf("%d temp files left", len(left))
 	}
 	c.Clean()
-	if _, _, err := c.OpenObject(out[:]); err == nil {
-		t.Fatal("opened a removed object")
+	out := sha256.Sum256(body(0, objSize))
+	if _, err := c.OpenPacked(out[:], codec.Zstd); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("removed object: %v, want ErrNotExist", err)
 	}
 }

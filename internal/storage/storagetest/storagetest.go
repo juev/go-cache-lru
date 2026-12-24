@@ -5,7 +5,6 @@ package storagetest
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"io"
 	"path/filepath"
@@ -25,26 +24,22 @@ func FileURL(dir string) string {
 	return "file://" + p
 }
 
-// Run exercises b. Drivers that skip empty objects pass skipEmpty.
-func Run(t *testing.T, b storage.Backend, skipEmpty bool) {
+// Run exercises b, which must be empty.
+func Run(t *testing.T, b storage.Backend) {
 	t.Helper()
 	ctx := context.Background()
-	action := sha256.Sum256([]byte("action"))
+	const key = "v2/ab/abcdef"
 
-	if _, err := b.Get(ctx, action[:]); !errors.Is(err, storage.ErrNotFound) {
+	if _, err := b.Get(ctx, key); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("get missing: %v, want ErrNotFound", err)
 	}
-
-	bodies := [][]byte{[]byte("first"), bytes.Repeat([]byte("x"), 1<<20)}
-	if !skipEmpty {
-		bodies = append(bodies, []byte{})
-	}
-	for _, body := range bodies {
-		out := sha256.Sum256(body)
-		if err := b.Put(ctx, action[:], out[:], int64(len(body)), bytes.NewReader(body)); err != nil {
+	// Each put replaces the object before.
+	for _, body := range [][]byte{[]byte("first"), bytes.Repeat([]byte("x"), 1<<20), []byte("last")} {
+		// Hide the type: the cache passes readers that cannot seek.
+		if err := b.Put(ctx, key, int64(len(body)), io.MultiReader(bytes.NewReader(body))); err != nil {
 			t.Fatalf("put %d bytes: %v", len(body), err)
 		}
-		obj, err := b.Get(ctx, action[:])
+		obj, err := b.Get(ctx, key)
 		if err != nil {
 			t.Fatalf("get after put: %v", err)
 		}
@@ -53,10 +48,15 @@ func Run(t *testing.T, b storage.Backend, skipEmpty bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(got, body) || obj.Size != int64(len(body)) || !bytes.Equal(obj.OutputID, out[:]) {
-			t.Fatalf("get returned size %d, %d bytes, output %x; want %d bytes, output %x",
-				obj.Size, len(got), obj.OutputID, len(body), out)
+		if !bytes.Equal(got, body) || obj.Size != int64(len(body)) {
+			t.Fatalf("get returned size %d, %d bytes; want %d", obj.Size, len(got), len(body))
 		}
+	}
+	if err := b.Put(ctx, "v2/cd/short", 10, strings.NewReader("short")); err == nil {
+		t.Error("put of a body shorter than its size: want an error")
+	}
+	if _, err := b.Get(ctx, "v2/cd/short"); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("incomplete object is visible: %v", err)
 	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)

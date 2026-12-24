@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/juev/go-cache-lru/internal/cache"
+	"github.com/juev/go-cache-lru/internal/codec"
 	"github.com/juev/go-cache-lru/internal/protocol"
 	"github.com/juev/go-cache-lru/internal/storage"
 )
@@ -33,6 +34,8 @@ type Options struct {
 	Cache *cache.Cache
 	// Remote is an optional second storage tier.
 	Remote storage.Backend
+	// Compression is applied to uploads. Downloads of any method work.
+	Compression codec.Method
 	// IdleTimeout stops the server after this long without sessions; 0
 	// disables it.
 	IdleTimeout time.Duration
@@ -95,7 +98,7 @@ func New(opts Options) *Server {
 		idleFrom: time.Now(),
 	}
 	if opts.Remote != nil {
-		s.remote = newRemote(opts.Remote, opts.Cache, logf)
+		s.remote = newRemote(opts.Remote, opts.Cache, opts.Compression, logf)
 	}
 	if opts.Executable != "" {
 		s.exe = newExeWatch(opts.Executable)

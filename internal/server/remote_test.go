@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/juev/go-cache-lru/internal/cache"
+	"github.com/juev/go-cache-lru/internal/codec"
 	"github.com/juev/go-cache-lru/internal/storage"
 )
 
@@ -19,9 +20,9 @@ type fakeBackend struct {
 	put func(ctx context.Context) error
 }
 
-func (f *fakeBackend) Get(ctx context.Context, _ []byte) (*storage.Object, error) { return f.get(ctx) }
+func (f *fakeBackend) Get(ctx context.Context, _ string) (*storage.Object, error) { return f.get(ctx) }
 
-func (f *fakeBackend) Put(ctx context.Context, _, _ []byte, _ int64, _ io.Reader) error {
+func (f *fakeBackend) Put(ctx context.Context, _ string, _ int64, _ io.Reader) error {
 	return f.put(ctx)
 }
 
@@ -33,7 +34,7 @@ func openRemote(t *testing.T, b storage.Backend) *remote {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := newRemote(b, c, t.Logf)
+	r := newRemote(b, c, codec.Zstd, t.Logf)
 	t.Cleanup(func() {
 		r.close(time.Second)
 		_ = c.Close()
@@ -42,8 +43,13 @@ func openRemote(t *testing.T, b storage.Backend) *remote {
 }
 
 func testObject(body []byte) *storage.Object {
+	data := append(remoteHeader(outputOf(body), int64(len(body)), codec.None), body...)
+	return &storage.Object{Size: int64(len(data)), Body: io.NopCloser(bytes.NewReader(data))}
+}
+
+func outputOf(body []byte) []byte {
 	out := sha256.Sum256(body)
-	return &storage.Object{OutputID: out[:], Size: int64(len(body)), Body: io.NopCloser(bytes.NewReader(body))}
+	return out[:]
 }
 
 // hungReader blocks like a file on a network share that went away.
@@ -113,12 +119,7 @@ func TestPutErrorsDoNotStopGets(t *testing.T) {
 	})
 	l := r.c.NewLease()
 	defer l.Release()
-	body := []byte("local")
-	out := sha256.Sum256(body)
-	e, err := r.c.Put(l, []byte("a1"), out[:], int64(len(body)), bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
+	e := putLocal(t, r.c, "a1", []byte("local"))
 	for range 2 * breakerErrors {
 		r.upload(upload{action: []byte("a1"), output: e.OutputID, size: e.Size})
 	}

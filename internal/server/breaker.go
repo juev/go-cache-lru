@@ -42,6 +42,13 @@ func (b *breaker) allow(now time.Time) bool {
 	return true
 }
 
+// paused reports whether allow would refuse, without starting a request.
+func (b *breaker) paused(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.open && now.Before(b.retry)
+}
+
 // done records the outcome of a request and reports whether it opened or
 // closed the breaker. A missing object is an answer, not a failure.
 func (b *breaker) done(now time.Time, err error) (opened, closed bool) {

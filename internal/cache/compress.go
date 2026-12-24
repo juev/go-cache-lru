@@ -279,26 +279,75 @@ func (c *Cache) tempFile(write func(io.Writer) error) (name string, size int64, 
 	return f.Name(), size, nil
 }
 
-// OpenObject opens the file of an object as it is stored and returns its
-// compression method. The file stays readable if the object is evicted.
-func (c *Cache) OpenObject(outputID []byte) (*os.File, codec.Method, error) {
+// Packed is the body of an object for transfer to another machine. Sending
+// it compressed saves transfer time and remote storage.
+type Packed struct {
+	*os.File
+	Method codec.Method
+	Size   int64 // of the file
+	temp   bool
+}
+
+// Close closes the file and removes it if it was made for the transfer.
+func (p *Packed) Close() error {
+	err := p.File.Close()
+	if p.temp {
+		_ = os.Remove(p.Name())
+	}
+	return err
+}
+
+// OpenPacked opens an object for transfer. A raw object is compressed with m
+// unless that does not make it smaller; a compressed one is used as it is.
+// The file stays readable if the object is evicted.
+func (c *Cache) OpenPacked(outputID []byte, m codec.Method) (*Packed, error) {
+	p, err := c.openObject(outputID)
+	if err != nil || p.Method != codec.None || m == codec.None {
+		return p, err
+	}
+	name, size, err := c.tempFile(func(w io.Writer) error { return m.Compress(w, p.File) })
+	if err == nil && size < p.Size {
+		_ = p.Close()
+		f, err := os.Open(name)
+		if err != nil {
+			_ = os.Remove(name)
+			return nil, err
+		}
+		return &Packed{File: f, Method: m, Size: size, temp: true}, nil
+	}
+	if err == nil {
+		_ = os.Remove(name)
+		_, err = p.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		_ = p.Close()
+		return nil, err
+	}
+	return p, nil
+}
+
+// openObject opens the file of an object as it is stored.
+func (c *Cache) openObject(outputID []byte) (*Packed, error) {
 	output, err := encodeID(outputID)
 	if err != nil {
-		return nil, codec.None, err
+		return nil, err
 	}
 	for try := 0; ; try++ {
 		c.mu.Lock()
 		b := c.blobs[output]
 		if b == nil {
 			c.mu.Unlock()
-			return nil, codec.None, os.ErrNotExist
+			return nil, os.ErrNotExist
 		}
-		m := b.method
+		m, size := b.method, b.stored
 		c.mu.Unlock()
 		f, err := os.Open(c.path(output, m))
+		if err == nil {
+			return &Packed{File: f, Method: m, Size: size}, nil
+		}
 		// The object may have changed its form in between.
-		if err == nil || try == 3 || !errors.Is(err, os.ErrNotExist) {
-			return f, m, err
+		if try == 3 || !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
 	}
 }
