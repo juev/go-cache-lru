@@ -90,7 +90,8 @@ See [Use](#use) for Windows, prebuilt binaries and all flags.
   [below](#automatic-updates).
 - **Pluggable remote storage.** Optional second tier behind the local disk:
   `file://` for a directory such as a network share, `s3://` for AWS S3,
-  Cloudflare R2, MinIO and other S3-compatible services.
+  Cloudflare R2, MinIO and other S3-compatible services, `sftp://` for any
+  SSH server.
 
 ## Install
 
@@ -581,10 +582,30 @@ job may end first and lose the uploads.
 
 # MinIO without TLS
 --remote='s3://go-cache?endpoint=localhost:9000&insecure=1'
+
+# directory /srv/go-cache on an SSH server
+--remote='sftp://me@build.example.com/srv/go-cache?key=~/.ssh/go-cache'
 ```
 
 S3 credentials come from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, the
 shared credentials file or instance metadata.
+
+SFTP needs no extra software on the server, only an account with a key:
+
+- *The key* is the file named by `key`. It must not have a passphrase,
+  because the daemon cannot ask for one. Without `key` the daemon uses the
+  SSH agent (`SSH_AUTH_SOCK`), then `id_ed25519`, `id_ecdsa` and `id_rsa` in
+  `~/.ssh`. Prefer a key file: a daemon started by an IDE may not see the
+  agent. Passwords are not supported.
+- *The server* must be in `~/.ssh/known_hosts` or `/etc/ssh/ssh_known_hosts`.
+  Connect once with `ssh` to add it, or name another file with
+  `known_hosts`, for example in a CI job. This check cannot be turned off,
+  because a fake server could put its own code into your programs.
+- *`~/.ssh/config` is not read*, so host aliases and jump hosts do not work.
+  Put user, host and port into the URL.
+
+If the login fails, builds continue without the remote. The reason is in the
+daemon's log.
 
 Objects are uploaded [compressed](#compression) with the method of
 `--compression`, unless that makes them larger. Each object names its method,
@@ -616,7 +637,7 @@ the limit is left. `go-cache-lru remote-trim` does it at once.
 
 - One machine with the setting is enough. Several do no harm: they pick the
   same objects, and a deleted object is only a miss. Give it to a machine
-  you trust with deleting; on S3 it needs `s3:DeleteObject` and
+  you trust with deleting. On S3 it needs `s3:DeleteObject` and
   `s3:ListBucket`.
 - The last use of an object is its modification time. A download refreshes
   it when it is older than 24 hours. On S3 that is a copy of the object onto

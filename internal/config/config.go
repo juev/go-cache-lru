@@ -99,7 +99,7 @@ func Register(fs *flag.FlagSet) *Flags {
 	fs.StringVar(&f.maxSize, "max-size", d.size("max-size", "30GiB"), "evict when the cache grows above this `size` ["+EnvMaxSize+"]")
 	fs.StringVar(&f.targetSize, "target-size", d.size("target-size", "25GiB"), "size to shrink the cache to on eviction ["+EnvTargetSize+"]")
 	fs.StringVar(&f.compression, "compression", d.method("compression", codec.Zstd), "`method` for objects not used recently: zstd, lz4 or none ["+EnvCompression+"]")
-	fs.StringVar(&f.remote, "remote", d.string("remote"), "optional remote storage `URL` (file://..., s3://...) ["+EnvRemote+"]")
+	fs.StringVar(&f.remote, "remote", d.string("remote"), "optional remote storage `URL` (file://..., s3://..., sftp://...) ["+EnvRemote+"]")
 	fs.StringVar(&f.remoteMax, "remote-max-size", d.size("remote-max-size", "0"), "delete the least recently used remote objects above this `size`, 0 never ["+EnvRemoteMax+"]")
 	fs.StringVar(&f.socket, "socket", d.string("socket"), "daemon socket `path` (default: <dir>/gocacheprog/daemon.sock) ["+EnvSocket+"]")
 	fs.DurationVar(&f.idle, "idle-timeout", d.duration("idle-timeout", 0), "stop the daemon after this long without go commands, 0 never ["+EnvIdleTimeout+"]")
@@ -125,7 +125,7 @@ func (f *Flags) Resolve() (Config, error) {
 	if c.Dir == "" {
 		c.Dir = c.GoCache
 	}
-	if c.Dir, err = filepath.Abs(expandHome(c.Dir)); err != nil {
+	if c.Dir, err = filepath.Abs(ExpandHome(c.Dir)); err != nil {
 		return c, err
 	}
 	if c.GoCache == "" {
@@ -155,7 +155,7 @@ func (f *Flags) Resolve() (Config, error) {
 	c.FilesID = f.filesID
 	c.AutoUpdate = f.autoUpdate
 	c.UpdateInterval = f.updateEvery
-	c.Socket = expandHome(f.socket)
+	c.Socket = ExpandHome(f.socket)
 	if c.Socket == "" {
 		c.Socket = defaultSocket(c.StateDir())
 	}
@@ -234,7 +234,7 @@ func splitQuoted(s string) ([]string, error) {
 	}
 }
 
-func expandHome(p string) string {
+func ExpandHome(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
 			return filepath.Join(home, p[1:])

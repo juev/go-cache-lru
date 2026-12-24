@@ -16,6 +16,7 @@ import (
 	"github.com/juev/go-cache-lru/internal/storage"
 	_ "github.com/juev/go-cache-lru/internal/storage/filestore" // file:// driver
 	_ "github.com/juev/go-cache-lru/internal/storage/s3store"   // s3:// driver
+	_ "github.com/juev/go-cache-lru/internal/storage/sftpstore" // sftp:// driver
 	"github.com/juev/go-cache-lru/internal/update"
 )
 
