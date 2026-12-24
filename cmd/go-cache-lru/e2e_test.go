@@ -468,6 +468,22 @@ func TestConfigInit(t *testing.T) {
 	}
 }
 
+func TestStatsTrimpathHint(t *testing.T) {
+	const hint = "go env -w GOFLAGS="
+	e := newEnv(t)
+	if out, err := e.run(writeModule(t, ""), "go", "build", "./b"); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	if out, err := e.plugin("stats"); err != nil || strings.Contains(out, hint) {
+		t.Fatalf("stats with -trimpath: %v\n%s", err, out)
+	}
+	e.vars = append(e.vars, "GOFLAGS=", "GOENV=off")
+	if out, err := e.plugin("stats"); err != nil || !strings.Contains(out, hint) {
+		t.Fatalf("stats without -trimpath gives no hint: %v\n%s", err, out)
+	}
+	e.stats() // the JSON stays plain
+}
+
 // TestConfigFile checks that go commands and control commands use the
 // configuration file, and that flags in GOCACHEPROG win for both.
 func TestConfigFile(t *testing.T) {

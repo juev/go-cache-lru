@@ -19,7 +19,9 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -219,11 +221,31 @@ func stats(cfg config.Config, o *cmdOpts) error {
 		return enc.Encode(st)
 	}
 	printStatus(os.Stdout, st)
+	if out, err := exec.Command("go", "env", "GOFLAGS").Output(); err == nil {
+		if cmd := trimpathHint(strings.TrimSpace(string(out))); cmd != "" {
+			fmt.Printf("\nWorktrees do not share their own packages without -trimpath. To share them, run\n  %s\n", cmd)
+		}
+	}
 	if st.Breakdown != nil {
 		printBreakdown(os.Stdout, *st.Breakdown, st.Cache.Size)
 		printHistory(os.Stdout, st.History)
 	}
 	return nil
+}
+
+// trimpathHint returns the command that adds -trimpath to flags, the value
+// of GOFLAGS, or "" if it is there.
+func trimpathHint(flags string) string {
+	var keep []string
+	for _, f := range strings.Fields(flags) {
+		name, value, _ := strings.Cut(strings.TrimLeft(f, "-"), "=")
+		if name != "trimpath" {
+			keep = append(keep, f)
+		} else if on, err := strconv.ParseBool(value); value == "" || err == nil && on {
+			return ""
+		}
+	}
+	return fmt.Sprintf("go env -w GOFLAGS=%q", strings.Join(append(keep, "-trimpath"), " "))
 }
 
 func printStatus(w io.Writer, st server.Status) {

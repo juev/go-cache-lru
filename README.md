@@ -138,6 +138,10 @@ set -gx GOCACHEPROG "$HOME/go/bin/go-cache-lru --dir=$HOME/.cache/go-lru"    # f
 
 Keep `GOFLAGS=-trimpath` as well: without it the worktree path is part of
 every cache key, and each worktree fills the cache with its own copies.
+`go env -w GOFLAGS=-trimpath` sets it once for every shell and IDE, and
+`stats` reminds you while it is missing. Debuggers then need a path mapping
+(`substitute-path` in Delve), and tests that locate files through
+`runtime.Caller` may break.
 
 The go command starts the daemon on first use. Its log is
 `<dir>/gocacheprog/daemon.log`.
