@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"testing"
 	"time"
 )
@@ -133,8 +134,8 @@ func TestEvictionRunsCounted(t *testing.T) {
 		put(t, c, l, action(i), body(i, obj))
 	}
 	l.Release()
-	c.evictIfNeeded()
-	c.evictIfNeeded() // already below the limit: not a run
+	c.shrinkIfNeeded(context.Background())
+	c.shrinkIfNeeded(context.Background()) // already below the limit: not a run
 	if runs := c.Counters().EvictionRuns.Load(); runs != 1 {
 		t.Fatalf("eviction runs %d, want 1", runs)
 	}

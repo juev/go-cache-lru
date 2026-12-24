@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/juev/go-cache-lru/internal/codec"
 )
 
 // Flags in GOCACHEPROG are hard to read, and shells, IDEs and scripts each
@@ -26,6 +28,7 @@ var settings = map[string]string{
 	"dir":              EnvDir,
 	"max-size":         EnvMaxSize,
 	"target-size":      EnvTargetSize,
+	"compression":      EnvCompression,
 	"remote":           EnvRemote,
 	"socket":           EnvSocket,
 	"idle-timeout":     EnvIdleTimeout,
@@ -48,6 +51,9 @@ const template = `# Configuration of go-cache-lru, see
 # The cache is shrunk to target-size when it grows above max-size.
 #max-size = 30GiB
 #target-size = 25GiB
+
+# Compression of objects not used recently: zstd, lz4 or none.
+#compression = zstd
 
 # Remote storage shared by several machines. Default: none.
 #remote = s3://my-bucket/go-cache?region=eu-central-1
@@ -236,6 +242,14 @@ func (d *defaults) size(name, def string) string {
 		return err
 	})
 	return def
+}
+
+func (d *defaults) method(name string, def codec.Method) string {
+	d.parse(name, func(v string) (err error) {
+		def, err = codec.Parse(v)
+		return err
+	})
+	return def.String()
 }
 
 func (d *defaults) duration(name string, def time.Duration) time.Duration {

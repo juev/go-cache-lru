@@ -238,6 +238,7 @@ func printStatus(w io.Writer, st server.Status) {
 	p("directory", "%s", c.Dir)
 	p("size", "%s of %s (target %s), %.1f%%", config.FormatSize(c.Size), config.FormatSize(c.MaxSize), config.FormatSize(c.TargetSize), 100*float64(c.Size)/float64(c.MaxSize))
 	p("entries", "%d actions, %d objects, %d pinned", c.Entries, c.Objects, c.Pinned)
+	p("compressed", "%s", compressedLine(c))
 	p("counters since", "%s", k.Since.Format(time.DateTime))
 	total := k.Hits + k.Misses
 	rate := 0.0
@@ -274,6 +275,17 @@ func printStatus(w io.Writer, st server.Status) {
 		p(w.name, "%s", periodLine(sum))
 	}
 	p("advice", "%s", st.Advice.Text)
+}
+
+// compressedLine says how much of the cache is compressed and what that
+// saves. Zero is shown too: it means that the cache has not been full yet.
+func compressedLine(c cache.Snapshot) string {
+	line := fmt.Sprintf("%d of %d objects", c.Compressed, c.Objects)
+	if c.Compressed == 0 {
+		return line
+	}
+	return fmt.Sprintf("%s, %s stored as %s, %s saved", line, config.FormatSize(c.CompressedFrom),
+		config.FormatSize(c.CompressedSize), config.FormatSize(c.CompressedFrom-c.CompressedSize))
 }
 
 func periodLine(h cache.HourStats) string {

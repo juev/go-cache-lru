@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/juev/go-cache-lru/internal/cache"
+	"github.com/juev/go-cache-lru/internal/codec"
 )
 
 // Environment variables.
@@ -24,6 +25,7 @@ const (
 	EnvDir          = "GOCACHELRU_DIR"
 	EnvMaxSize      = "GOCACHELRU_MAX_SIZE"
 	EnvTargetSize   = "GOCACHELRU_TARGET_SIZE"
+	EnvCompression  = "GOCACHELRU_COMPRESSION"
 	EnvRemote       = "GOCACHELRU_REMOTE"
 	EnvSocket       = "GOCACHELRU_SOCKET"
 	EnvIdleTimeout  = "GOCACHELRU_IDLE_TIMEOUT"
@@ -53,6 +55,7 @@ type Config struct {
 	GoCache        string        // the go command's GOCACHE, watched for "go clean -cache"
 	MaxSize        int64         // eviction starts above this
 	TargetSize     int64         // eviction shrinks to this
+	Compression    codec.Method  // for objects the cache would evict
 	Remote         string        // optional remote storage URL
 	Socket         string        // daemon socket path
 	IdleTimeout    time.Duration // daemon exits after this long without sessions; 0 never
@@ -79,6 +82,7 @@ func (c Config) LogPath() string { return filepath.Join(c.StateDir(), "daemon.lo
 // over the environment and the environment over the files.
 type Flags struct {
 	dir, maxSize, targetSize, remote, socket string
+	compression                              string
 	idle, drain, updateEvery                 time.Duration
 	autoUpdate                               bool
 	filesID                                  string
@@ -92,6 +96,7 @@ func Register(fs *flag.FlagSet) *Flags {
 	fs.StringVar(&f.dir, "dir", d.string("dir"), "cache `directory` (default: GOCACHE) ["+EnvDir+"]")
 	fs.StringVar(&f.maxSize, "max-size", d.size("max-size", "30GiB"), "evict when the cache grows above this `size` ["+EnvMaxSize+"]")
 	fs.StringVar(&f.targetSize, "target-size", d.size("target-size", "25GiB"), "size to shrink the cache to on eviction ["+EnvTargetSize+"]")
+	fs.StringVar(&f.compression, "compression", d.method("compression", codec.Zstd), "`method` for objects not used recently: zstd, lz4 or none ["+EnvCompression+"]")
 	fs.StringVar(&f.remote, "remote", d.string("remote"), "optional remote storage `URL` (file://..., s3://...) ["+EnvRemote+"]")
 	fs.StringVar(&f.socket, "socket", d.string("socket"), "daemon socket `path` (default: <dir>/gocacheprog/daemon.sock) ["+EnvSocket+"]")
 	fs.DurationVar(&f.idle, "idle-timeout", d.duration("idle-timeout", 0), "stop the daemon after this long without go commands, 0 never ["+EnvIdleTimeout+"]")
@@ -132,6 +137,9 @@ func (f *Flags) Resolve() (Config, error) {
 	if c.TargetSize <= 0 || c.TargetSize > c.MaxSize {
 		return c, fmt.Errorf("--target-size (%s) must be positive and not above --max-size (%s)", f.targetSize, f.maxSize)
 	}
+	if c.Compression, err = codec.Parse(f.compression); err != nil {
+		return c, fmt.Errorf("--compression: %w", err)
+	}
 	c.Remote = f.remote
 	c.IdleTimeout = f.idle
 	c.DrainTimeout = f.drain
@@ -155,6 +163,7 @@ func (c Config) Args() []string {
 		"--dir=" + c.Dir,
 		"--max-size=" + strconv.FormatInt(c.MaxSize, 10),
 		"--target-size=" + strconv.FormatInt(c.TargetSize, 10),
+		"--compression=" + c.Compression.String(),
 		"--socket=" + c.Socket,
 		"--idle-timeout=" + c.IdleTimeout.String(),
 		"--shutdown-timeout=" + c.DrainTimeout.String(),

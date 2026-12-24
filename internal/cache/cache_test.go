@@ -170,7 +170,7 @@ func TestEvictsLeastRecentlyUsed(t *testing.T) {
 	l := c.NewLease()
 	put(t, c, l, action(5), body(5, obj)) // over the limit now
 	l.Release()
-	c.evictIfNeeded()
+	c.shrinkIfNeeded(context.Background())
 
 	for _, i := range []int{2, 3, 4} {
 		mustMiss(t, c, action(i))
@@ -407,14 +407,14 @@ func TestConcurrentSessions(t *testing.T) {
 					}
 				}
 				if round%5 == 0 {
-					c.evictIfNeeded()
+					c.shrinkIfNeeded(context.Background())
 				}
 				l.Release()
 			}
 		}()
 	}
 	wg.Wait()
-	c.evictIfNeeded()
+	c.shrinkIfNeeded(context.Background())
 
 	// The accounted size must match what is on disk.
 	c.mu.Lock()

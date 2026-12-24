@@ -57,7 +57,7 @@ func (c *Cache) Breakdown() Breakdown {
 			continue
 		}
 		seen[b] = struct{}{}
-		u := usage(b.size)
+		u := usage(b.stored)
 
 		i := 0
 		for i < len(sizeBounds) && b.size >= sizeBounds[i] {

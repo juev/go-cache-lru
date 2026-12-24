@@ -112,7 +112,7 @@ func TestFileErrors(t *testing.T) {
 	}
 	for _, line := range []string{
 		"max-siez = 1G", "max-size", "= 1G", "dir = /other", "json = true",
-		"max-size = lots", "idle-timeout = soon", "auto-update = maybe",
+		"max-size = lots", "idle-timeout = soon", "auto-update = maybe", "compression = gzip",
 	} {
 		path := writeFiles(t, "dir = /x\n"+line+"\n", "")
 		_, err := parse(t)

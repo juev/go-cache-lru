@@ -241,6 +241,39 @@ func TestSizeLimitEvicts(t *testing.T) {
 	}
 }
 
+// TestCompression fills the cache above its limit: objects are compressed,
+// and a build that needs them again still hits.
+func TestCompression(t *testing.T) {
+	// The build stores about 100 MiB, which fits when most is compressed.
+	e := newEnv(t, "GOCACHELRU_MAX_SIZE=80MiB", "GOCACHELRU_TARGET_SIZE=60MiB")
+	mod := writeModule(t, "")
+	if out, err := e.run(mod, "go", "build", "./..."); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c := e.stats().Cache
+		if c.Compressed > 0 && c.Size <= c.TargetSize {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("nothing compressed: %+v", c)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	before := e.stats().Cache.Counters
+	if before.Evictions != 0 {
+		t.Fatalf("%d entries evicted although compression was enough", before.Evictions)
+	}
+	if out, err := e.run(writeModule(t, ""), "go", "build", "./..."); err != nil {
+		t.Fatalf("build from compressed objects: %v\n%s", err, out)
+	}
+	after := e.stats().Cache.Counters
+	if hits, misses := after.Hits-before.Hits, after.Misses-before.Misses; hits < 10*misses {
+		t.Fatalf("%d hits, %d misses after compression", hits, misses)
+	}
+}
+
 func TestGoCleanCache(t *testing.T) {
 	e := newEnv(t)
 	mod := writeModule(t, "")

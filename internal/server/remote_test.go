@@ -120,7 +120,7 @@ func TestPutErrorsDoNotStopGets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 * breakerErrors {
-		r.upload(upload{action: []byte("a1"), output: e.OutputID, size: e.Size, path: e.Path})
+		r.upload(upload{action: []byte("a1"), output: e.OutputID, size: e.Size})
 	}
 	if n := r.c.Counters().RemoteErrors.Load(); n != 2*breakerErrors {
 		t.Fatalf("%d remote errors, want %d", n, 2*breakerErrors)

@@ -5,6 +5,7 @@
 // Layout inside the cache directory (normally GOCACHE):
 //
 //	xx/<output>-pd         object body, shared by all actions with this output
+//	xx/<output>-pz, -pl    the same, compressed with zstd or lz4
 //	ff/.gocacheprog        sentinel that disappears on "go clean -cache"
 //	                       (kept in GOCACHE when the cache lives elsewhere,
 //	                       with a marker at its top that a clean leaves)
@@ -22,6 +23,7 @@ package cache
 import (
 	"bufio"
 	"container/list"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -31,6 +33,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/juev/go-cache-lru/internal/codec"
 )
 
 const (
@@ -73,6 +77,10 @@ type Options struct {
 	MaxSize int64
 	// TargetSize is the size eviction shrinks the cache to.
 	TargetSize int64
+	// Compression is applied to the least recently used objects when the
+	// cache reaches MaxSize, before anything is evicted. Objects that are
+	// already compressed stay readable with any setting.
+	Compression codec.Method
 	// Logf receives diagnostics. Nil discards them.
 	Logf func(format string, args ...any)
 	// Now overrides the clock in tests.
@@ -96,11 +104,23 @@ type entry struct {
 	lruEntry *list.Element
 }
 
+// blob is an object file. Several entries can share one, because different
+// actions may produce the same output.
 type blob struct {
-	output string // hex
-	size   int64
-	refs   int // index entries pointing here
-	pins   int // outstanding leases
+	output    string // hex
+	size      int64  // of the body
+	method    codec.Method
+	stored    int64         // file size, less than size if compressed
+	dense     bool          // compression does not save space
+	restoring chan struct{} // closed when a running restore ends
+	refs      int           // index entries pointing here
+	pins      int           // outstanding leases
+}
+
+// trashed names a file to delete.
+type trashed struct {
+	output string
+	method codec.Method
 }
 
 // Cache is the local store. It is safe for concurrent use.
@@ -119,7 +139,7 @@ type Cache struct {
 	lru      *list.List // *entry, most recently used first
 	size     int64
 	peak     int64          // largest size since the last history record
-	trash    []string       // outputs dropped under mu, removed by unlock
+	trash    []trashed      // files dropped under mu, removed by unlock
 	deleting map[string]int // outputs whose files unlock has yet to remove
 	deleted  sync.Cond      // signaled when unlock has removed files
 
@@ -204,7 +224,7 @@ func (c *Cache) Counters() *Counters { return c.stats }
 func (c *Cache) statsPath() string { return filepath.Join(c.stateDir, "stats.json") }
 
 func (c *Cache) blobPath(output string) string {
-	return filepath.Join(c.dir, output[:2], output+blobSuffix)
+	return c.path(output, codec.None)
 }
 
 func usage(size int64) int64 {
@@ -298,8 +318,14 @@ func (c *Cache) Get(l *Lease, actionID []byte) (Entry, bool, error) {
 	}
 	res := Entry{Size: b.size, Time: e.putTime, Path: c.blobPath(b.output)}
 	output := b.output
+	compressed := b.method != codec.None
 	c.mu.Unlock()
 
+	if compressed {
+		if err := c.restore(b); err != nil {
+			c.logf("restore %s: %v", output, err) // and miss below
+		}
+	}
 	if _, err := os.Stat(res.Path); err != nil {
 		// Removed behind our back, most likely by "go clean -cache".
 		c.mu.Lock()
@@ -340,7 +366,7 @@ func (c *Cache) Put(l *Lease, actionID, outputID []byte, size int64, body io.Rea
 	// If the object is already stored, pin it and skip the write.
 	c.mu.Lock()
 	b := c.blobs[output]
-	if b != nil && b.size == size {
+	if b != nil && b.size == size && b.method == codec.None {
 		l.pinLocked(b)
 	} else {
 		b = nil
@@ -375,7 +401,7 @@ func (c *Cache) Put(l *Lease, actionID, outputID []byte, size int64, body io.Rea
 		// A rescan after "go clean -cache" detached the object we pinned.
 		// Use what the rescan found, or write the body after all; it has
 		// not been read yet.
-		if cur := c.blobs[output]; cur != nil && cur.size == size {
+		if cur := c.blobs[output]; cur != nil && cur.size == size && cur.method == codec.None {
 			l.pinLocked(cur)
 			b = cur
 			break
@@ -389,10 +415,8 @@ func (c *Cache) Put(l *Lease, actionID, outputID []byte, size int64, body io.Rea
 	if b == nil {
 		// A dropped copy of this object may still be waiting for its
 		// unlink, which would take our file with it.
-		for c.deleting[output] > 0 {
-			c.deleted.Wait()
-		}
-		if old := c.blobs[output]; old != nil && old.size == size && fileExists(blobPath) {
+		c.waitDeletedLocked(output)
+		if old := c.blobs[output]; old != nil && old.size == size && old.method == codec.None && fileExists(blobPath) {
 			// A concurrent put stored the same object first. Keep its file:
 			// a reader may have it open, and Windows cannot replace an open
 			// file. A file removed behind our back is written again below.
@@ -404,15 +428,15 @@ func (c *Cache) Put(l *Lease, actionID, outputID []byte, size int64, body io.Rea
 			tmp = ""
 			if old != nil {
 				// Same content; reuse the record so pins and refs stay together.
-				c.size -= usage(old.size)
 				old.size = size
+				c.setFormLocked(old, codec.None, size)
 				b = old
 			} else {
-				b = &blob{output: output, size: size}
+				b = &blob{output: output, size: size, stored: size}
 				c.blobs[output] = b
+				c.size += usage(size)
+				c.peak = max(c.peak, c.size)
 			}
-			c.size += usage(size)
-			c.peak = max(c.peak, c.size)
 		}
 		l.pinLocked(b)
 	}
@@ -441,18 +465,23 @@ func (c *Cache) Put(l *Lease, actionID, outputID []byte, size int64, body io.Rea
 	return Entry{OutputID: outputID, Size: size, Time: now, Path: blobPath}, nil
 }
 
-func (c *Cache) writeTemp(outputID []byte, size int64, body io.Reader) (string, error) {
+// createTemp creates a file to be renamed into place. It restores the temp
+// directory if someone deleted it while the daemon was running.
+func (c *Cache) createTemp() (*os.File, error) {
 	f, err := os.CreateTemp(c.tmpDir, "put-")
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(c.tmpDir, 0o700); err != nil {
+			return nil, err
+		}
+		f, err = os.CreateTemp(c.tmpDir, "put-")
+	}
+	return f, err
+}
+
+func (c *Cache) writeTemp(outputID []byte, size int64, body io.Reader) (string, error) {
+	f, err := c.createTemp()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if err := os.MkdirAll(c.tmpDir, 0o700); err != nil {
-				return "", err
-			}
-			f, err = os.CreateTemp(c.tmpDir, "put-")
-		}
-		if err != nil {
-			return "", err
-		}
+		return "", err
 	}
 	h := sha256.New()
 	// The protocol body decodes in pieces of at most 768 bytes; unbuffered,
@@ -522,10 +551,22 @@ func (c *Cache) maybeDropBlobLocked(b *blob) {
 	if b.refs > 0 || b.pins > 0 || c.blobs[b.output] != b {
 		return
 	}
-	c.trash = append(c.trash, b.output)
+	c.trash = append(c.trash, trashed{b.output, b.method})
 	c.deleting[b.output]++
 	delete(c.blobs, b.output)
-	c.size -= usage(b.size)
+	c.size -= usage(b.stored)
+	if b.method != codec.None {
+		c.idx.setRaw(b.output)
+	}
+}
+
+// waitDeletedLocked waits until no file of output is about to be unlinked,
+// so that a new one can be moved into place. It releases c.mu while it
+// waits.
+func (c *Cache) waitDeletedLocked(output string) {
+	for c.deleting[output] > 0 {
+		c.deleted.Wait()
+	}
 }
 
 // unlock releases c.mu and then removes the objects dropped under it.
@@ -537,13 +578,13 @@ func (c *Cache) unlock() {
 	if len(trash) == 0 {
 		return
 	}
-	for _, output := range trash {
-		_ = os.Remove(c.blobPath(output))
+	for _, t := range trash {
+		_ = os.Remove(c.path(t.output, t.method))
 	}
 	c.mu.Lock()
-	for _, output := range trash {
-		if c.deleting[output]--; c.deleting[output] == 0 {
-			delete(c.deleting, output)
+	for _, t := range trash {
+		if c.deleting[t.output]--; c.deleting[t.output] == 0 {
+			delete(c.deleting, t.output)
 		}
 	}
 	c.deleted.Broadcast()
@@ -590,11 +631,8 @@ func (c *Cache) evict(target int64, all bool) (entries int, bytes int64) {
 	}
 }
 
-// evictIfNeeded runs eviction when the cache is above the size limit.
-func (c *Cache) evictIfNeeded() {
-	if c.Size() <= c.opts.MaxSize {
-		return
-	}
+// evictToTarget evicts down to the target size and counts it.
+func (c *Cache) evictToTarget() {
 	start := c.now()
 	n, bytes := c.Evict(c.opts.TargetSize)
 	c.stats.Evictions.Add(int64(n))
@@ -606,7 +644,9 @@ func (c *Cache) evictIfNeeded() {
 }
 
 // Trim shrinks the cache to the target size even if it is below the limit.
+// It returns what was evicted after compression.
 func (c *Cache) Trim() (entries int, bytes int64) {
+	c.compressCold(context.Background(), c.opts.TargetSize)
 	n, b := c.Evict(c.opts.TargetSize)
 	c.stats.Evictions.Add(int64(n))
 	c.stats.EvictedBytes.Add(b)
@@ -636,7 +676,12 @@ type Snapshot struct {
 	Entries    int
 	Objects    int
 	Pinned     int // pinned objects
-	Counters   CountersSnapshot
+	// Compressed objects: their number, the size of their bodies and the
+	// disk space they use.
+	Compressed     int
+	CompressedFrom int64
+	CompressedSize int64
+	Counters       CountersSnapshot
 }
 
 // Snapshot returns the current state.
@@ -653,6 +698,11 @@ func (c *Cache) Snapshot() Snapshot {
 	for _, b := range c.blobs {
 		if b.pins > 0 {
 			s.Pinned++
+		}
+		if b.method != codec.None {
+			s.Compressed++
+			s.CompressedFrom += b.size
+			s.CompressedSize += usage(b.stored)
 		}
 	}
 	c.mu.Unlock()

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite" // database/sql driver "sqlite"
+
+	"github.com/juev/go-cache-lru/internal/codec"
 )
 
 // flushInterval is how long the first queued change waits for others to
@@ -24,6 +26,13 @@ CREATE TABLE IF NOT EXISTS entries (
 	size     INTEGER NOT NULL,
 	put_time INTEGER NOT NULL, -- unix nanos
 	atime    INTEGER NOT NULL  -- unix nanos, last access (LRU key)
+) WITHOUT ROWID;
+
+-- Objects without a row are not compressed.
+CREATE TABLE IF NOT EXISTS compressed (
+	output TEXT PRIMARY KEY,
+	method TEXT NOT NULL,
+	stored INTEGER NOT NULL -- file size
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS hourly (
@@ -47,13 +56,16 @@ const (
 	opUpsert opKind = iota
 	opTouch
 	opDelete
+	opCompressed
+	opRaw
 )
 
 type op struct {
 	kind    opKind
 	action  string
 	output  string
-	size    int64
+	method  string // opCompressed
+	size    int64  // opCompressed: file size
 	putTime int64
 	atime   int64
 }
@@ -63,6 +75,12 @@ type row struct {
 	action, output string
 	size           int64
 	putTime, atime time.Time
+}
+
+// form is how an object is stored.
+type form struct {
+	method codec.Method
+	stored int64
 }
 
 // index persists the in-memory index to SQLite. Changes are queued in
@@ -146,6 +164,17 @@ func (x *index) delete(action string) {
 	x.add(op{kind: opDelete, action: action})
 }
 
+// setCompressed records that an object is stored compressed, and its file
+// size, so that a start does not have to look at every file.
+func (x *index) setCompressed(output string, m codec.Method, stored int64) {
+	x.add(op{kind: opCompressed, output: output, method: m.String(), size: stored})
+}
+
+// setRaw records that an object is not compressed or gone.
+func (x *index) setRaw(output string) {
+	x.add(op{kind: opRaw, output: output})
+}
+
 func (x *index) loop() {
 	defer close(x.done)
 	t := time.NewTimer(flushInterval)
@@ -213,6 +242,15 @@ func (x *index) apply(ops []op) error {
 	if err != nil {
 		return err
 	}
+	compressed, err := tx.Prepare(`INSERT INTO compressed (output, method, stored) VALUES (?, ?, ?)
+		ON CONFLICT (output) DO UPDATE SET method = excluded.method, stored = excluded.stored`)
+	if err != nil {
+		return err
+	}
+	raw, err := tx.Prepare(`DELETE FROM compressed WHERE output = ?`)
+	if err != nil {
+		return err
+	}
 	for _, o := range ops {
 		switch o.kind {
 		case opUpsert:
@@ -221,6 +259,10 @@ func (x *index) apply(ops []op) error {
 			_, err = touch.Exec(o.atime, o.action)
 		case opDelete:
 			_, err = del.Exec(o.action)
+		case opCompressed:
+			_, err = compressed.Exec(o.output, o.method, o.size)
+		case opRaw:
+			_, err = raw.Exec(o.output)
 		}
 		if err != nil {
 			return err
@@ -245,6 +287,26 @@ func (x *index) load() ([]row, error) {
 		}
 		r.putTime, r.atime = time.Unix(0, put), time.Unix(0, atime)
 		res = append(res, r)
+	}
+	return res, rows.Err()
+}
+
+// loadCompressed returns the recorded form of the compressed objects.
+func (x *index) loadCompressed() (map[string]form, error) {
+	rows, err := x.db.Query(`SELECT output, method, stored FROM compressed`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	res := make(map[string]form)
+	for rows.Next() {
+		var output, method string
+		var f form
+		if err := rows.Scan(&output, &method, &f.stored); err != nil {
+			return nil, err
+		}
+		f.method, _ = codec.Parse(method) // unknown: the file name decides
+		res[output] = f
 	}
 	return res, rows.Err()
 }

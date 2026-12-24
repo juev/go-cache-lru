@@ -53,9 +53,12 @@ See [Use](#use) for Windows, prebuilt binaries and all flags.
 ## Features
 
 - **Size limit with LRU eviction.** Above `--max-size` (30 GiB by default)
-  the daemon removes the least recently used entries until the cache is down
-  to `--target-size` (25 GiB). "Used" means the last get or put; the order
-  survives daemon restarts through file modification times.
+  the daemon compresses and then removes the least recently used entries until
+  the cache is down to `--target-size` (25 GiB). "Used" means the last get or
+  put; the order survives daemon restarts through file modification times.
+- **Compression instead of eviction.** At the limit, objects that were not
+  used recently are compressed with zstd before anything is evicted. See
+  [below](#compression).
 - **One place for settings.** An optional
   [configuration file](#configuration-file) replaces flags in `GOCACHEPROG`.
 - **One backend for all go commands.** The first go command starts the
@@ -175,6 +178,7 @@ the variable over the file.
 | `--dir` | `GOCACHELRU_DIR` | `GOCACHE` | cache directory |
 | `--max-size` | `GOCACHELRU_MAX_SIZE` | `30GiB` | eviction starts above this |
 | `--target-size` | `GOCACHELRU_TARGET_SIZE` | `25GiB` | eviction shrinks the cache to this |
+| `--compression` | `GOCACHELRU_COMPRESSION` | `zstd` | [compression](#compression) of objects not used recently: `zstd`, `lz4` or `none` |
 | `--remote` | `GOCACHELRU_REMOTE` | none | remote storage URL |
 | `--socket` | `GOCACHELRU_SOCKET` | `<dir>/gocacheprog/daemon.sock` | daemon socket |
 | `--idle-timeout` | `GOCACHELRU_IDLE_TIMEOUT` | `0` (never) | daemon exits after this long without go commands |
@@ -334,6 +338,44 @@ How to read it:
   branches should still hit, raise `--max-size`.
 - `advice`: the history needs 24 hours with go commands before it suggests
   a limit.
+
+### Compression
+
+The go command opens cache objects as files, so an object must be
+uncompressed while it is in use. The daemon therefore compresses only when
+the cache grows past `--max-size`:
+
+1. It compresses objects, least recently used first, until the cache is
+   down to `--target-size`. The most recently used ones, up to half of
+   `--target-size`, always stay uncompressed.
+2. If that is not enough, it evicts the least recently used entries.
+
+Below the limit nothing changes. A get of a compressed object writes the
+uncompressed file back first. Compression runs in the background on at most
+two cores, and the cache may exceed the limit until it is done.
+
+| Method | Space saved | Compression | Decompression |
+|---|---|---|---|
+| `zstd` | 4.1 times | 314 MiB/s | 1,027 MiB/s |
+| `lz4` | 2.9 times | 521 MiB/s | 2,048 MiB/s |
+
+Measured on one core of an Apple M1 Max with the 1,005 objects (225 MiB) of
+a build, vet and test of this repository. With `zstd` and the default limits
+the cache holds roughly 2.5 times as much as without compression.
+
+`--compression` applies to objects compressed from then on. Everything
+already in the cache stays readable, whatever the setting.
+
+`stats` shows how much is compressed and what that saves:
+
+```
+compressed      412 of 1853 objects, 9.1 GiB stored as 2.2 GiB, 6.9 GiB saved
+```
+
+`0 of 1853 objects` is normal while the cache has not reached `--max-size`.
+
+Versions without compression ignore compressed objects and do not delete
+them. Run `go-cache-lru clean` before you go back to one.
 
 ### Hourly history and size advice
 
@@ -571,7 +613,8 @@ relays bytes between the go command and a daemon session. The daemon:
 - owns the directory through an exclusive lock (`flock`, `LockFileEx` on
   Windows) on `<dir>/gocacheprog/daemon.lock`; the lock dies with the
   process, so a crash never blocks the next start;
-- stores an object once per output ID (`xx/<output>-pd`), so identical
+- stores an object once per output ID (`xx/<output>-pd`, or `-pz` and `-pl`
+  when [compressed](#compression)), so identical
   outputs of different actions share one file; the suffix differs from the
   go command's own `-a`/`-d` files, so its age-based trimming never touches
   them;
