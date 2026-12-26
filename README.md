@@ -395,7 +395,8 @@ serving it, and every two seconds while go commands run:
 
 - with the cache in `GOCACHE`, the clean has already removed its files, and
   the daemon drops the index entries whose objects are gone;
-- with a separate `--dir`, the daemon removes every entry not in use.
+- with a separate `--dir`, the daemon removes every entry not in use. If
+  `GOCACHE` was deleted as a whole, it removes nothing.
 
 `go clean -testcache` works unchanged: entries carry their put time, which
 the go command compares with its expiry mark.

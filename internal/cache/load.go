@@ -204,7 +204,21 @@ func (c *Cache) writeSentinel() error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(p, []byte("go-cache-lru: removed by go clean -cache\n"), 0o644)
+	if err := os.WriteFile(p, []byte("go-cache-lru: removed by go clean -cache\n"), 0o644); err != nil {
+		return err
+	}
+	if c.goCache == c.dir {
+		return nil
+	}
+	return os.WriteFile(c.markerPath(), []byte("go-cache-lru: kept by go clean -cache\n"), 0o644)
+}
+
+// markerPath is a file next to the directories that "go clean -cache"
+// removes. Tools delete a scratch GOCACHE as a whole when they are done. If
+// the marker is gone too, that has happened, and nobody asked to empty a
+// cache that lives elsewhere.
+func (c *Cache) markerPath() string {
+	return filepath.Join(c.goCache, filepath.Base(c.sentinelPath()))
 }
 
 // CheckExternalClean detects "go clean -cache" (or a manual wipe) by the
@@ -217,6 +231,15 @@ func (c *Cache) CheckExternalClean() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, err := os.Stat(c.sentinelPath()); !os.IsNotExist(err) {
+		return false
+	}
+	if c.goCache != c.dir && !fileExists(c.markerPath()) {
+		// Watch the folder again if a go command has created a new one.
+		if fileExists(c.goCache) {
+			if err := c.writeSentinel(); err != nil {
+				c.logf("restore sentinel: %v", err)
+			}
+		}
 		return false
 	}
 	before := c.size

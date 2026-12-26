@@ -488,6 +488,45 @@ func TestSeparateDirWatchesGoCache(t *testing.T) {
 	l.Release()
 }
 
+// Tools delete their scratch GOCACHE when they are done. That must not empty
+// a cache that lives elsewhere and that others use.
+func TestDeletedGoCacheIsNoClean(t *testing.T) {
+	dir, gocache := t.TempDir(), filepath.Join(t.TempDir(), "scratch")
+	c, err := Open(Options{Dir: dir, GoCache: gocache, MaxSize: 1 << 30, TargetSize: 1 << 29, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	l := c.NewLease()
+	put(t, c, l, action(1), []byte("shared"))
+	l.Release()
+
+	if err := os.RemoveAll(gocache); err != nil {
+		t.Fatal(err)
+	}
+	if c.CheckExternalClean() {
+		t.Error("deleted folder taken for a clean")
+	}
+	if fileExists(gocache) {
+		t.Error("deleted folder came back")
+	}
+	// The next go command creates the folder before it connects.
+	if err := os.MkdirAll(filepath.Join(gocache, sentinelDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if c.CheckExternalClean() {
+		t.Error("new folder taken for a clean")
+	}
+	l = c.NewLease()
+	mustHit(t, c, l, action(1), []byte("shared"))
+	l.Release()
+
+	simulateGoClean(t, gocache)
+	if !c.CheckExternalClean() {
+		t.Error("clean of the new folder not detected")
+	}
+}
+
 func TestImportsFileBasedIndex(t *testing.T) {
 	dir := t.TempDir()
 	// Lay out two entries the way the file-based index stored them.
