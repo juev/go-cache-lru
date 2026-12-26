@@ -66,11 +66,12 @@ func Run(ctx context.Context, cfg config.Config, lockWait time.Duration, logf fu
 
 	start := time.Now()
 	c, err := cache.Open(cache.Options{
-		Dir:        cfg.Dir,
-		GoCache:    cfg.GoCache,
-		MaxSize:    cfg.MaxSize,
-		TargetSize: cfg.TargetSize,
-		Logf:       logf,
+		Dir:         cfg.Dir,
+		GoCache:     cfg.GoCache,
+		MaxSize:     cfg.MaxSize,
+		TargetSize:  cfg.TargetSize,
+		Compression: cfg.Compression,
+		Logf:        logf,
 	})
 	if err != nil {
 		return err

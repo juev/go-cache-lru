@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/juev/go-cache-lru/internal/codec"
 )
 
 func TestParseSize(t *testing.T) {
@@ -39,14 +41,14 @@ func parse(t *testing.T, args ...string) (Config, error) {
 func TestDefaults(t *testing.T) {
 	gocache := t.TempDir()
 	t.Setenv("GOCACHE", gocache)
-	for _, k := range []string{EnvDir, EnvMaxSize, EnvTargetSize, EnvSocket, EnvRemote, EnvAutoUpdate, EnvUpdateEvery} {
+	for _, k := range []string{EnvDir, EnvMaxSize, EnvTargetSize, EnvSocket, EnvRemote, EnvAutoUpdate, EnvUpdateEvery, EnvCompression} {
 		t.Setenv(k, "")
 	}
 	c, err := parse(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Dir != gocache || c.GoCache != gocache || c.MaxSize != 30<<30 || c.TargetSize != 25<<30 {
+	if c.Dir != gocache || c.GoCache != gocache || c.MaxSize != 30<<30 || c.TargetSize != 25<<30 || c.Compression != codec.Zstd {
 		t.Fatalf("defaults: %+v", c)
 	}
 	if c.AutoUpdate || c.UpdateInterval != 6*time.Hour {
@@ -140,7 +142,7 @@ func TestFlagsOverrideEnv(t *testing.T) {
 
 func TestArgsRoundTrip(t *testing.T) {
 	t.Setenv("GOCACHE", t.TempDir())
-	c, err := parse(t, "--dir="+t.TempDir(), "--max-size=3G", "--target-size=2G", "--remote=file:///x", "--idle-timeout=1h")
+	c, err := parse(t, "--dir="+t.TempDir(), "--max-size=3G", "--target-size=2G", "--remote=file:///x", "--idle-timeout=1h", "--compression=lz4")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"errors"
-	"os"
 	"sync"
 	"time"
 
@@ -34,7 +33,6 @@ type remote struct {
 type upload struct {
 	action, output []byte
 	size           int64
-	path           string
 }
 
 func newRemote(b storage.Backend, c *cache.Cache, logf func(string, ...any)) *remote {
@@ -77,7 +75,7 @@ func (r *remote) fetch(l *cache.Lease, action []byte) (cache.Entry, bool) {
 // skipped: the remote is a cache too.
 func (r *remote) enqueue(action []byte, e cache.Entry) {
 	select {
-	case r.queue <- upload{action: action, output: e.OutputID, size: e.Size, path: e.Path}:
+	case r.queue <- upload{action: action, output: e.OutputID, size: e.Size}:
 	default:
 		r.c.Counters().RemoteErrors.Add(1)
 	}
@@ -93,14 +91,20 @@ func (r *remote) uploader() {
 func (r *remote) upload(u upload) {
 	k := r.c.Counters()
 	// An open file stays readable even if eviction unlinks it meanwhile.
-	f, err := os.Open(u.path)
+	f, method, err := r.c.OpenObject(u.output)
 	if err != nil {
 		return // evicted before upload
 	}
 	defer func() { _ = f.Close() }()
+	body, err := method.NewReader(f)
+	if err != nil {
+		r.logf("remote put %x: %v", u.action, err)
+		return
+	}
+	defer func() { _ = body.Close() }()
 	ctx, cancel := context.WithTimeout(r.ctx, remotePutTimeout)
 	defer cancel()
-	if err := r.b.Put(ctx, u.action, u.output, u.size, f); err != nil {
+	if err := r.b.Put(ctx, u.action, u.output, u.size, body); err != nil {
 		k.RemoteErrors.Add(1)
 		r.logf("remote put %x: %v", u.action, err)
 		return

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/juev/go-cache-lru/internal/codec"
 )
 
 type scannedMeta struct {
@@ -23,8 +25,9 @@ type scannedMeta struct {
 }
 
 type scanResult struct {
-	blobs  map[string]struct{} // outputs with an object file
-	legacy []string            // index entry files of the file-based index
+	blobs  map[string]codec.Method // outputs with an object file
+	stale  []trashed               // compressed files next to a raw one
+	legacy []string                // index entry files of the file-based index
 }
 
 // loadLocked rebuilds the in-memory index from the database and reconciles
@@ -50,6 +53,13 @@ func (c *Cache) loadLocked() error {
 	if err != nil {
 		return err
 	}
+	forms, err := c.idx.loadCompressed()
+	if err != nil {
+		return err
+	}
+	for _, t := range res.stale {
+		_ = os.Remove(c.path(t.output, t.method))
+	}
 	c.entries = make(map[string]*entry, len(rows))
 	c.blobs = make(map[string]*blob, len(res.blobs))
 	c.lru = list.New()
@@ -64,9 +74,15 @@ func (c *Cache) loadLocked() error {
 		}
 		b := c.blobs[r.output]
 		if b == nil {
-			b = &blob{output: r.output, size: r.size}
+			b = &blob{output: r.output, size: r.size, stored: r.size, method: res.blobs[r.output]}
+			if b.method != codec.None {
+				if err := c.loadForm(b, forms[r.output]); err != nil {
+					c.idx.delete(r.action)
+					continue
+				}
+			}
 			c.blobs[r.output] = b
-			c.size += usage(r.size)
+			c.size += usage(b.stored)
 		} else if b.size != r.size {
 			c.idx.delete(r.action)
 			continue
@@ -76,12 +92,48 @@ func (c *Cache) loadLocked() error {
 		c.entries[r.action] = e
 		b.refs++
 	}
-	for output := range res.blobs {
+	for output, m := range res.blobs {
 		if c.blobs[output] == nil {
-			_ = os.Remove(c.blobPath(output))
+			_ = os.Remove(c.path(output, m))
+		}
+	}
+	for output := range forms {
+		if b := c.blobs[output]; b == nil || b.method == codec.None {
+			c.idx.setRaw(output)
 		}
 	}
 	return c.writeSentinel()
+}
+
+// loadForm sets the file size of a compressed object from the index, or
+// from the file if a crash kept it out of the index.
+func (c *Cache) loadForm(b *blob, f form) error {
+	if f.method == b.method {
+		b.stored = f.stored
+		return nil
+	}
+	info, err := os.Stat(c.path(b.output, b.method))
+	if err != nil {
+		return err
+	}
+	b.stored = info.Size()
+	c.idx.setCompressed(b.output, b.method, b.stored)
+	return nil
+}
+
+// add records an object file. An object may have two files after a crash;
+// the raw one can be used right away.
+func (r *scanResult) add(output string, m codec.Method) {
+	old, dup := r.blobs[output]
+	switch {
+	case !dup:
+		r.blobs[output] = m
+	case m == codec.None:
+		r.blobs[output] = m
+		r.stale = append(r.stale, trashed{output, old})
+	default:
+		r.stale = append(r.stale, trashed{output, m})
+	}
 }
 
 // scan lists object files by name only: no per-file open or stat.
@@ -89,7 +141,7 @@ func (c *Cache) scan() scanResult {
 	var (
 		mu  sync.Mutex
 		wg  sync.WaitGroup
-		res = scanResult{blobs: make(map[string]struct{})}
+		res = scanResult{blobs: make(map[string]codec.Method)}
 		ch  = make(chan string)
 	)
 	for range 8 {
@@ -104,11 +156,14 @@ func (c *Cache) scan() scanResult {
 				mu.Lock()
 				for _, de := range des {
 					name := de.Name()
-					switch {
-					case strings.HasSuffix(name, blobSuffix):
-						res.blobs[strings.TrimSuffix(name, blobSuffix)] = struct{}{}
-					case strings.HasSuffix(name, metaSuffix):
+					if strings.HasSuffix(name, metaSuffix) {
 						res.legacy = append(res.legacy, filepath.Join(sub, name))
+						continue
+					}
+					for m, suffix := range suffixes {
+						if output, ok := strings.CutSuffix(name, suffix); ok {
+							res.add(output, m)
+						}
 					}
 				}
 				mu.Unlock()
@@ -242,17 +297,17 @@ func (c *Cache) CheckExternalClean() bool {
 	return true
 }
 
-// Run evicts in the background until ctx is done, whenever a put or a
-// released lease leaves the cache above the limit. Detecting "go clean
-// -cache" and saving counters are driven by the server, which knows when
-// go commands are active.
+// Run compresses and evicts in the background until ctx is done, whenever a
+// put or a released lease leaves the cache above the limit. Detecting "go
+// clean -cache" and saving counters are driven by the server, which knows
+// when go commands are active.
 func (c *Cache) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.evictCh:
-			c.evictIfNeeded()
+			c.shrinkIfNeeded(ctx)
 		}
 	}
 }
