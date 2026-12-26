@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -16,19 +17,29 @@ const (
 	remotePutTimeout = time.Minute
 	uploadQueue      = 4096
 	uploadWorkers    = 4
+	// maxGets bounds concurrent downloads. A download that hangs keeps its
+	// slot, so they cannot pile up.
+	maxGets = 64
+	// abandonTimeout is how long close waits for uploads that ignore their
+	// cancellation, such as writes to a network share that went away.
+	abandonTimeout = 5 * time.Second
 )
 
 // remote is the optional second tier. Local misses are looked up there and
 // local puts are uploaded in the background, so a slow remote never holds
-// up a build beyond remoteGetTimeout.
+// up a build beyond remoteGetTimeout. Downloads and uploads have a breaker
+// each: with read-only credentials every upload fails and downloads work.
 type remote struct {
-	b      storage.Backend
-	c      *cache.Cache
-	logf   func(string, ...any)
-	queue  chan upload
-	wg     sync.WaitGroup
-	ctx    context.Context
-	cancel context.CancelFunc
+	b          storage.Backend
+	c          *cache.Cache
+	logf       func(string, ...any)
+	queue      chan upload
+	wg         sync.WaitGroup
+	ctx        context.Context
+	cancel     context.CancelFunc
+	getTimeout time.Duration
+	slots      chan struct{}
+	gets, puts breaker
 }
 
 type upload struct {
@@ -39,7 +50,8 @@ type upload struct {
 
 func newRemote(b storage.Backend, c *cache.Cache, logf func(string, ...any)) *remote {
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &remote{b: b, c: c, logf: logf, queue: make(chan upload, uploadQueue), ctx: ctx, cancel: cancel}
+	r := &remote{b: b, c: c, logf: logf, queue: make(chan upload, uploadQueue), ctx: ctx, cancel: cancel,
+		getTimeout: remoteGetTimeout, slots: make(chan struct{}, maxGets)}
 	for range uploadWorkers {
 		r.wg.Add(1)
 		go r.uploader()
@@ -50,9 +62,12 @@ func newRemote(b storage.Backend, c *cache.Cache, logf func(string, ...any)) *re
 // fetch copies an object from the remote into the local cache.
 func (r *remote) fetch(l *cache.Lease, action []byte) (cache.Entry, bool) {
 	k := r.c.Counters()
-	ctx, cancel := context.WithTimeout(r.ctx, remoteGetTimeout)
-	defer cancel()
-	obj, err := r.b.Get(ctx, action)
+	if !r.gets.allow(time.Now()) {
+		k.RemoteErrors.Add(1)
+		return cache.Entry{}, false
+	}
+	e, remoteErr, err := r.download(l, action)
+	r.record(&r.gets, "downloads", remoteErr)
 	if errors.Is(err, storage.ErrNotFound) {
 		k.RemoteMisses.Add(1)
 		return cache.Entry{}, false
@@ -62,15 +77,83 @@ func (r *remote) fetch(l *cache.Lease, action []byte) (cache.Entry, bool) {
 		r.logf("remote get %x: %v", action, err)
 		return cache.Entry{}, false
 	}
-	defer func() { _ = obj.Body.Close() }()
-	e, err := r.c.Put(l, action, obj.OutputID, obj.Size, obj.Body)
-	if err != nil {
-		k.RemoteErrors.Add(1)
-		r.logf("remote get %x: store locally: %v", action, err)
-		return cache.Entry{}, false
-	}
 	k.RemoteHits.Add(1)
 	return e, true
+}
+
+// download gets an object and stores it locally. remoteErr is set if the
+// remote is to blame for err, rather than the object or the local disk.
+//
+// Drivers cannot always be interrupted: a read from a hung network share
+// ignores its context. So the driver runs in a goroutine that download
+// leaves behind at the timeout. The lease stays on this side, because the
+// session may be over by the time the driver returns.
+func (r *remote) download(l *cache.Lease, action []byte) (e cache.Entry, remoteErr, err error) {
+	ctx, cancel := context.WithTimeout(r.ctx, r.getTimeout)
+	defer cancel()
+	select {
+	case r.slots <- struct{}{}:
+	case <-ctx.Done():
+		return e, ctx.Err(), ctx.Err()
+	}
+	type result struct {
+		obj *storage.Object
+		err error
+	}
+	got := make(chan result, 1)
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }() // ends the copy below
+	go func() {
+		defer func() { <-r.slots }()
+		obj, err := r.b.Get(ctx, action)
+		got <- result{obj, err}
+		if err != nil {
+			return
+		}
+		defer func() { _ = obj.Body.Close() }()
+		_, err = io.Copy(pw, obj.Body)
+		_ = pw.CloseWithError(err)
+	}()
+	var res result
+	select {
+	case res = <-got:
+	case <-ctx.Done():
+		return e, ctx.Err(), ctx.Err()
+	}
+	if res.err != nil {
+		return e, res.err, res.err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = pw.CloseWithError(ctx.Err()) })
+	defer stop()
+	body := &errReader{r: pr}
+	e, err = r.c.Put(l, action, res.obj.OutputID, res.obj.Size, body)
+	return e, body.err, err
+}
+
+// errReader remembers the error that ended r.
+type errReader struct {
+	r   io.Reader
+	err error
+}
+
+func (e *errReader) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		e.err = err
+	}
+	return n, err
+}
+
+// record passes the outcome of a request to b and logs when the daemon
+// stops or resumes using the remote.
+func (r *remote) record(b *breaker, what string, err error) {
+	opened, closed := b.done(time.Now(), err)
+	switch {
+	case opened:
+		r.logf("remote: %d errors in a row, %s stop; next try in %v: %v", breakerErrors, what, breakerPause, err)
+	case closed:
+		r.logf("remote: %s work again", what)
+	}
 }
 
 // enqueue schedules an upload. When the queue is full the object is
@@ -98,9 +181,15 @@ func (r *remote) upload(u upload) {
 		return // evicted before upload
 	}
 	defer func() { _ = f.Close() }()
+	if !r.puts.allow(time.Now()) {
+		k.RemoteErrors.Add(1)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.ctx, remotePutTimeout)
 	defer cancel()
-	if err := r.b.Put(ctx, u.action, u.output, u.size, f); err != nil {
+	err = r.b.Put(ctx, u.action, u.output, u.size, f)
+	r.record(&r.puts, "uploads", err)
+	if err != nil {
 		k.RemoteErrors.Add(1)
 		r.logf("remote put %x: %v", u.action, err)
 		return
@@ -121,7 +210,12 @@ func (r *remote) close(timeout time.Duration) {
 	case <-time.After(timeout):
 		r.logf("abandoning %d queued uploads after %v", len(r.queue), timeout)
 		r.cancel()
-		<-done
+		select {
+		case <-done:
+		case <-time.After(abandonTimeout):
+			r.logf("remote does not respond, leaving uploads behind")
+			return
+		}
 	}
 	r.cancel()
 	if err := r.b.Close(); err != nil {

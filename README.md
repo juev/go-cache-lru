@@ -408,6 +408,13 @@ miss the daemon asks the remote (10 s timeout) and copies the object to disk.
 After a local put it uploads the object in the background. When the upload
 queue is full, it skips the object and counts a remote error.
 
+A remote that stops answering does not hold up builds for long. After 5
+errors in a row the daemon skips it for 30 s, then tries a single request and
+resumes when that works. Lookups and uploads skipped this way count as remote
+errors. Downloads and uploads are tracked separately, so read-only
+credentials keep downloads working. The timeout also holds for a network
+share that hangs.
+
 ```sh
 # directory, e.g. a network share
 --remote=file:///Volumes/share/go-cache
