@@ -430,6 +430,18 @@ shared credentials file or instance metadata. go-cache-lru never deletes
 remote objects; use a bucket lifecycle rule to expire them. Empty objects are
 not uploaded.
 
+**Give write access only to people and machines you trust to run code on
+yours.** The remote decides which object the go command gets for an action.
+That object ends up in your programs or is run directly. The SHA-256 check
+detects corrupted objects, not malicious ones, and entries are not signed.
+
+- *CI jobs that build untrusted code*, such as pull requests from forks, need
+  read-only credentials or no remote. On S3, read-only means `s3:GetObject`
+  and `s3:ListBucket`. Builds still work, but every upload fails and is
+  logged and counted as a remote error.
+- *`insecure=1` turns off TLS*, so anyone on the network path can replace
+  objects. Use it only on the same machine or on a network you trust.
+
 A new driver implements `storage.Backend` (`Get`, `Put`, `Close`) and
 registers a URL scheme with `storage.Register`; `internal/storage/storagetest`
 checks the expected behavior.
