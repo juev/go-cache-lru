@@ -74,15 +74,22 @@ func spawn(cfg config.Config) error {
 		return err
 	}
 	defer func() { _ = logf.Close() }()
-	cmd := exec.Command(exe, append(cfg.Args(), "serve")...)
+	cmd := daemonCommand(exe, cfg)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
-	cmd.Dir = "/"
 	detach(cmd)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start daemon: %w", err)
 	}
 	return cmd.Process.Release()
+}
+
+// daemonCommand returns the command that runs a daemon with cfg.
+func daemonCommand(exe string, cfg config.Config) *exec.Cmd {
+	cmd := exec.Command(exe, append(cfg.Args(), "serve")...)
+	cmd.Env = append(os.Environ(), config.EnvFilesID+"="+cfg.FilesID)
+	cmd.Dir = "/"
+	return cmd
 }
 
 // maxLog is the size at which the daemon log starts over.

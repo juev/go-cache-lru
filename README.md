@@ -21,14 +21,34 @@ limit.
 
 ## Quick start
 
+The go command uses the cache once `GOCACHEPROG` names it. Set that with
+`go env -w`, so that every shell, IDE and script on your account uses the same
+cache. The settings go into a configuration file:
+
 ```sh
 go install github.com/juev/go-cache-lru/cmd/go-cache-lru@latest
-export GOCACHEPROG="$(go env GOPATH)/bin/go-cache-lru --dir=$HOME/.cache/go-lru --max-size=30GiB --target-size=25GiB"
+go env -w GOCACHEPROG="$(go env GOPATH)/bin/go-cache-lru"
+go-cache-lru config init                        # creates the file and prints its path
+```
+
+Edit the file: choose a directory and the limits.
+
+```ini
+dir = ~/.cache/go-lru
+max-size = 30GiB
+target-size = 25GiB
+```
+
+Then build as usual:
+
+```sh
 go build ./...                                  # starts the daemon on first use
 go-cache-lru stats                              # hits, misses, size, evictions
 ```
 
-See [Use](#use) for fish, prebuilt binaries and all flags.
+To go back to the go command's own cache, run `go env -u GOCACHEPROG`.
+
+See [Use](#use) for Windows, prebuilt binaries and all flags.
 
 ## Features
 
@@ -36,6 +56,8 @@ See [Use](#use) for fish, prebuilt binaries and all flags.
   the daemon removes the least recently used entries until the cache is down
   to `--target-size` (25 GiB). "Used" means the last get or put; the order
   survives daemon restarts through file modification times.
+- **One place for settings.** An optional
+  [configuration file](#configuration-file) replaces flags in `GOCACHEPROG`.
 - **One backend for all go commands.** The first go command starts the
   daemon. Later ones, including parallel builds from different worktrees,
   connect to the same daemon over a unix socket. A file lock guarantees a
@@ -85,19 +107,30 @@ listens on a unix socket, which Windows supports since Windows 10 version
 
 ## Use
 
-Point `GOCACHEPROG` at the binary. Flags go into the same variable:
+The go command starts whatever `GOCACHEPROG` names. Point it at the binary
+with `go env -w`, which stores it where every go command finds it, including
+those of an IDE started from the Dock:
 
 ```sh
-export GOCACHEPROG="$HOME/go/bin/go-cache-lru \
-  --dir=$HOME/.cache/go-lru \
-  --max-size=30GiB \
-  --target-size=25GiB"
+go env -w GOCACHEPROG="$(go env GOPATH)/bin/go-cache-lru"
 ```
 
-fish:
+On Windows (PowerShell), the inner quotes allow a path with spaces:
 
-```fish
-set -gx GOCACHEPROG "$HOME/go/bin/go-cache-lru --dir=$HOME/.cache/go-lru --max-size=30GiB --target-size=25GiB"
+```powershell
+go env -w GOCACHEPROG="'$(go env GOPATH)\bin\go-cache-lru.exe'"
+```
+
+Put the settings into the [configuration file](#configuration-file). This is
+the recommended way, because they then apply to every go command and stay in
+one place.
+
+For a single shell or a CI job, flags in an environment variable are handier.
+The variable wins over `go env -w`, and flags win over the file:
+
+```sh
+export GOCACHEPROG="$HOME/go/bin/go-cache-lru --dir=$HOME/.cache/go-lru"     # bash, zsh
+set -gx GOCACHEPROG "$HOME/go/bin/go-cache-lru --dir=$HOME/.cache/go-lru"    # fish
 ```
 
 Keep `GOFLAGS=-trimpath` as well: without it the worktree path is part of
@@ -106,32 +139,34 @@ every cache key, and each worktree fills the cache with its own copies.
 The go command starts the daemon on first use. Its log is
 `<dir>/gocacheprog/daemon.log`.
 
-Without `--dir` the cache lives in `GOCACHE`. A separate directory is
+Without `dir` the cache lives in `GOCACHE`. A separate directory is
 cleaner: the go command still opens `GOCACHE` for the fuzzing corpus and
 test-cache expiry, and leftovers of the go command's own cache there do not
 mix with go-cache-lru's files. Remove those leftovers once with
 `go clean -cache` before switching.
 
-Tools started outside the shell (an IDE launched from the Dock) do not see
-the variable and keep using the go command's own cache. `go env -w` stores
-the setting where every go command finds it, whatever started it:
+**Set `dir` if tools use their own `GOCACHE`.** AI agents, sandboxes and build
+scripts often point `GOCACHE` at a scratch folder. Without `dir`, each such
+folder becomes a separate cache with its own daemon and its own size limit:
+three folders at 30 GiB can take 90 GiB, and none reuses the results of the
+others. With `dir` in the [configuration file](#configuration-file), they all
+share one cache and one limit:
 
-```sh
-go env -w GOCACHEPROG="$HOME/go/bin/go-cache-lru --dir=$HOME/.cache/go-lru --max-size=30GiB --target-size=25GiB"
+```ini
+dir = ~/.cache/go-lru
 ```
 
-A variable in the environment still wins over `go env -w`.
-
-Windows (PowerShell). Put a path with spaces in quotes inside the value:
-
-```powershell
-go env -w GOCACHEPROG="'$env:USERPROFILE\go\bin\go-cache-lru.exe' --dir='$env:LOCALAPPDATA\go-lru' --max-size=30GiB --target-size=25GiB"
-```
+- Deleting a scratch folder does not stop its daemon. If the folder was a
+  cache of its own, run `go-cache-lru --dir=<folder> stop` first.
+- The daemon notices `go clean -cache` only for the `GOCACHE` of the go
+  command that started it. `go-cache-lru clean` always empties the shared
+  cache.
 
 ### Flags
 
-Each flag defaults to an environment variable, and a flag wins over its
-variable.
+Each flag defaults to an environment variable and then to the
+[configuration file](#configuration-file). A flag wins over its variable, and
+the variable over the file.
 
 | Flag | Variable | Default | Meaning |
 |---|---|---|---|
@@ -151,8 +186,66 @@ what `du` reports.
 
 The flags are part of the daemon's identity only through `--dir` and
 `--socket`: a daemon keeps the limits it was started with. After changing
-them, run `go-cache-lru stop` and the next go command starts a daemon with
+flags or variables, run `go-cache-lru stop` and the next go command starts a daemon with
 the new values.
+
+### Configuration file
+
+Flags in `GOCACHEPROG` are hard to read and easy to get out of step between
+shells, IDEs and scripts. A configuration file keeps the settings in one
+place, and `GOCACHEPROG` is then only the path of the binary.
+
+1. Create the file. Every setting in it is explained and commented out, so
+   nothing changes yet:
+
+   ```sh
+   go-cache-lru config init
+   ```
+
+2. Edit the file whose path the command prints. Remove the `#` in front of
+   each setting you want to change:
+
+   ```ini
+   # ~/.config/go-cache-lru.conf
+   dir = ~/.cache/go-lru
+   max-size = 50GiB
+   target-size = 40GiB
+   ```
+
+3. If `GOCACHEPROG` contains flags, remove them, because a flag wins over the
+   file:
+
+   ```sh
+   go env -w GOCACHEPROG="$(go env GOPATH)/bin/go-cache-lru"
+   ```
+
+The file is optional. go-cache-lru works without one and never creates it by
+itself.
+
+**Where it is.** go-cache-lru reads two files, if they exist. A setting in
+the user's file wins over the same setting in the system's file.
+
+| File | Linux and macOS | Windows |
+|---|---|---|
+| user | `$XDG_CONFIG_HOME/go-cache-lru.conf`, by default `~/.config/go-cache-lru.conf` | `%AppData%\go-cache-lru.conf` |
+| system | `/etc/go-cache-lru.conf` | none |
+
+**Which value counts.** The first of these that is set: flag, `GOCACHELRU_*`
+variable, user's file, system's file, built-in default.
+
+**What a line looks like.** `name = value`, where the name is a flag from the
+[table above](#flags) without the dashes. A comment needs a line of its own
+that starts with `#`; after a value, `#` is part of the value. A typo stops go
+commands with an error that names the file and the line.
+
+**When a change takes effect.** You do not need to restart anything. The
+daemon notices the change when the next go command connects, and exits as
+soon as no go command is connected. The go command after that starts a daemon
+with the new settings.
+
+Changing `dir` or `socket` is different, because the new settings lead to
+another daemon and the old one keeps running. Run `go-cache-lru stop` before
+you change them.
 
 ### Commands
 
@@ -170,6 +263,7 @@ go-cache-lru stats -reset                            # zero the counters
 go-cache-lru trim                                    # shrink to --target-size now
 go-cache-lru clean                                   # drop everything not in use
 go-cache-lru stop                                    # graceful shutdown
+go-cache-lru config init                             # create a configuration file to edit
 go-cache-lru --dir=$HOME/.cache/go-lru serve         # run the daemon in the foreground
 go-cache-lru --version                               # version of the binary
 ```
@@ -297,9 +391,10 @@ never wait for GitHub, and a failed check changes nothing but the log.
 Control commands and the go-cache-lru processes that go commands start as
 GOCACHEPROG never check for updates.
 
-```sh
-go env -w GOCACHEPROG="$HOME/go/bin/go-cache-lru --dir=$HOME/.cache/go-lru --max-size=30GiB --target-size=25GiB --auto-update"
-go-cache-lru stop    # a running daemon keeps its settings; the next go command starts one with the new ones
+To turn it on, add this line to the [configuration file](#configuration-file):
+
+```ini
+auto-update = true
 ```
 
 A check goes like this:

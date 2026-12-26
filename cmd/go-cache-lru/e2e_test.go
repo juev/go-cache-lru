@@ -39,6 +39,7 @@ func TestMain(m *testing.M) {
 type env struct {
 	t     *testing.T
 	cache string
+	conf  string // directory of the configuration file
 	vars  []string
 	ctl   []string // flags for control commands
 }
@@ -48,8 +49,10 @@ func newEnv(t *testing.T, extra ...string) *env {
 	if testing.Short() {
 		t.Skip("e2e test")
 	}
-	e := &env{t: t, cache: t.TempDir()}
+	e := &env{t: t, cache: t.TempDir(), conf: t.TempDir()}
 	e.vars = append(os.Environ(),
+		"XDG_CONFIG_HOME="+e.conf,
+		"AppData="+e.conf,
 		"GOCACHE="+e.cache,
 		"GOCACHEPROG="+pluginBin,
 		"GOCACHELRU_DIR=",
@@ -418,6 +421,79 @@ func TestControlCommandsUseGoCacheProg(t *testing.T) {
 	}
 }
 
+func TestConfigInit(t *testing.T) {
+	e := newEnv(t)
+	out, err := e.plugin("config", "init")
+	if path := filepath.Join(e.conf, "go-cache-lru.conf"); err != nil || !strings.Contains(out, path) {
+		t.Fatalf("config init: %v\n%s", err, out)
+	}
+	if out, err := e.plugin("config", "init"); err == nil {
+		t.Fatalf("second config init replaced the file:\n%s", out)
+	}
+	if out, err := e.plugin("config", "other"); err == nil {
+		t.Fatalf("config other: want an error\n%s", out)
+	}
+}
+
+// TestConfigFile checks that go commands and control commands use the
+// configuration file, and that flags in GOCACHEPROG win for both.
+func TestConfigFile(t *testing.T) {
+	e := newEnv(t)
+	dir, other := t.TempDir(), t.TempDir()
+	conf := filepath.Join(e.conf, "go-cache-lru.conf")
+	if err := os.WriteFile(conf, []byte("dir = "+dir+"\nmax-size = 1GiB\ntarget-size = 512MiB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mod := writeModule(t, "")
+	if out, err := e.run(mod, "go", "build", "./b"); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	st := e.stats()
+	if st.Cache.Dir != dir || st.Cache.MaxSize != 1<<30 || st.Cache.Entries == 0 {
+		t.Fatalf("configuration file not used: %+v", st.Cache)
+	}
+	if out, err := e.plugin("stop"); err != nil {
+		t.Fatalf("stop: %v\n%s", err, out)
+	}
+	e.waitExit(st.PID, 10*time.Second)
+
+	e.vars = append(e.vars, "GOCACHEPROG="+pluginBin+" --dir="+other)
+	if out, err := e.run(mod, "go", "build", "./b"); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	if st := e.stats(); st.Cache.Dir != other || st.Cache.MaxSize != 1<<30 {
+		t.Fatalf("got dir %s, max size %d; want %s from GOCACHEPROG and 1 GiB from the file", st.Cache.Dir, st.Cache.MaxSize, other)
+	}
+}
+
+// TestConfigChangeRestarts edits the configuration file while a go command
+// runs: that command finishes with the old daemon, and the next one after it
+// gets a daemon with the new settings.
+func TestConfigChangeRestarts(t *testing.T) {
+	e := newEnv(t)
+	mod := writeModule(t, "")
+	done := e.startSlowTest(mod, 30*time.Second)
+	old := e.waitActive()
+	conf := filepath.Join(e.conf, "go-cache-lru.conf")
+	if err := os.WriteFile(conf, []byte("max-size = 2GiB\ntarget-size = 1GiB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.stats(); st.PID != old.PID {
+		t.Fatalf("daemon %d replaced by %d during a session", old.PID, st.PID)
+	}
+	e.stopSlowTest(mod)
+	if err := <-done; err != nil {
+		t.Fatalf("go test across the change: %v", err)
+	}
+	e.waitExit(old.PID, 10*time.Second)
+	if out, err := e.run(mod, "go", "build", "./b"); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	if st := e.stats(); st.Cache.MaxSize != 2<<30 {
+		t.Fatalf("max size %d after the change, want 2 GiB", st.Cache.MaxSize)
+	}
+}
+
 // TestRemoteTier builds on one machine and reads the results on another
 // through shared remote storage.
 func TestRemoteTier(t *testing.T) {
@@ -532,7 +608,7 @@ func (e *env) waitExit(pid int, d time.Duration) {
 	deadline := time.Now().Add(d)
 	for e.statsOrZero().PID == pid {
 		if time.Now().After(deadline) {
-			e.t.Fatalf("old daemon still running %v after its binary was replaced", d)
+			e.t.Fatalf("old daemon still running %v after its binary or configuration changed", d)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
