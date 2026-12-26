@@ -467,6 +467,11 @@ still draining holds the lock, and its successor waits for it
 (`serve --lock-wait`, by default the shutdown timeout plus 15 s), so a go
 command started during a shutdown waits instead of failing.
 
+Unix socket paths are limited to about 100 bytes. If `<dir>` is too long, the
+socket goes to the temp directory, where another user could create it first
+and pose as the daemon. On Linux and macOS, go-cache-lru therefore connects
+only to a daemon run by the current user or the owner of `<dir>`.
+
 When the shutdown timeout expires, the daemon closes the remaining sessions.
 Their go commands then fail with "GOCACHEPROG exited pre-Close", so set
 `--shutdown-timeout` longer than the longest test run if that matters.
