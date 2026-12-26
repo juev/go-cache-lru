@@ -170,6 +170,7 @@ go-cache-lru stats -reset                            # zero the counters
 go-cache-lru trim                                    # shrink to --target-size now
 go-cache-lru clean                                   # drop everything not in use
 go-cache-lru stop                                    # graceful shutdown
+go-cache-lru stop --wait                             # the same, returns when the daemon has exited
 go-cache-lru --dir=$HOME/.cache/go-lru serve         # run the daemon in the foreground
 go-cache-lru --version                               # version of the binary
 ```
@@ -407,6 +408,10 @@ is always the primary store, and remote storage is a second tier. On a local
 miss the daemon asks the remote (10 s timeout) and copies the object to disk.
 After a local put it uploads the object in the background. When the upload
 queue is full, it skips the object and counts a remote error.
+
+Uploads run in the background, so end a CI job with `go-cache-lru stop --wait`.
+It returns when the daemon has sent what is queued and exited; without it the
+job may end first and lose the uploads.
 
 ```sh
 # directory, e.g. a network share

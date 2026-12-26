@@ -48,6 +48,7 @@ func run(args []string) error {
 	fs.BoolVar(&o.json, "json", false, "stats: print JSON")
 	fs.BoolVar(&o.reset, "reset", false, "stats: reset counters")
 	fs.BoolVar(&o.verbose, "v", false, "stats: also show objects by size and by last access")
+	fs.BoolVar(&o.wait, "wait", false, "stop: return when the daemon has exited, after its last uploads")
 	fs.BoolVar(&o.version, "version", false, "print the version and exit")
 
 	// Flags may come before and after the command.
@@ -98,7 +99,7 @@ func run(args []string) error {
 	case "clean":
 		return cleanCmd(cfg, protocol.CmdClean)
 	case "stop":
-		return stop(cfg)
+		return stop(cfg, o)
 	default:
 		usage(os.Stderr, fs)
 		return fmt.Errorf("unknown command %q", cmd)
@@ -141,8 +142,8 @@ func adoptGoCacheProg(fs *flag.FlagSet) error {
 }
 
 type cmdOpts struct {
-	lockWait                      time.Duration
-	json, reset, verbose, version bool
+	lockWait                            time.Duration
+	json, reset, verbose, version, wait bool
 }
 
 func usage(w io.Writer, fs *flag.FlagSet) {
@@ -154,7 +155,7 @@ commands:
   stats    show statistics (-json, -reset, -v)
   trim     shrink the cache to the target size now
   clean    remove all entries not in use
-  stop     stop the daemon gracefully
+  stop     stop the daemon gracefully (-wait)
   version  print the version
 
 flags:
@@ -346,7 +347,7 @@ func cleanCmd(cfg config.Config, cmd protocol.Cmd) error {
 	return nil
 }
 
-func stop(cfg config.Config) error {
+func stop(cfg config.Config, o *cmdOpts) error {
 	conn, err := client.Dial(cfg)
 	if err != nil {
 		return fmt.Errorf("daemon is not running (socket %s)", cfg.Socket)
@@ -357,5 +358,19 @@ func stop(cfg config.Config) error {
 		return err
 	}
 	fmt.Printf("daemon %d is shutting down (%d active sessions will finish first)\n", st.PID, st.ActiveSessions)
-	return nil
+	if !o.wait {
+		return nil
+	}
+	// The daemon holds its lock until it exits. It waits up to the shutdown
+	// timeout for sessions and then again for uploads.
+	cfg.Dir = st.Cache.Dir
+	wait := 2*cfg.DrainTimeout + 15*time.Second
+	lock, err := server.LockFile(cfg.LockPath(), wait)
+	if errors.Is(err, server.ErrAlreadyRunning) {
+		return fmt.Errorf("daemon %d did not exit within %v, or another one took over (see %s)", st.PID, wait, cfg.LogPath())
+	}
+	if err != nil {
+		return err
+	}
+	return lock.Close()
 }

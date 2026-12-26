@@ -429,20 +429,17 @@ func TestRemoteTier(t *testing.T) {
 	if out, err := a.run(mod, "go", "build", "./..."); err != nil {
 		t.Fatalf("build A: %v\n%s", err, out)
 	}
-	// Uploads are asynchronous; stopping the daemon flushes them.
-	if out, err := a.plugin("stop"); err != nil {
+	// Uploads are asynchronous; stopping the daemon flushes them. With
+	// --wait the daemon is gone when the command returns, and so are the
+	// uploads a CI job would lose otherwise.
+	if out, err := a.plugin("stop", "--wait"); err != nil {
 		t.Fatalf("stop A: %v\n%s", err, out)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		if _, err := a.plugin("stats"); err != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("daemon A did not stop")
-		}
-		time.Sleep(50 * time.Millisecond)
+	lock, err := server.LockFile(filepath.Join(dirA, cache.StateDirName, "daemon.lock"), 0)
+	if err != nil {
+		t.Fatalf("daemon A still runs after stop --wait: %v", err)
 	}
+	_ = lock.Close()
 
 	b := newEnv(t, "GOCACHEPROG="+pluginBin+" --dir="+dirB+" "+shared)
 	b.ctl = []string{"--dir=" + dirB}
