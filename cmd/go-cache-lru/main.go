@@ -183,7 +183,7 @@ func serve(cfg config.Config, o *cmdOpts) error {
 func stats(cfg config.Config, o *cmdOpts) error {
 	conn, err := client.Dial(cfg)
 	if err != nil {
-		return fmt.Errorf("daemon is not running (socket %s)", cfg.Socket)
+		return fmt.Errorf("daemon is not running: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 	cmd := protocol.CmdStats
@@ -349,7 +349,7 @@ func cleanCmd(cfg config.Config, cmd protocol.Cmd) error {
 func stop(cfg config.Config) error {
 	conn, err := client.Dial(cfg)
 	if err != nil {
-		return fmt.Errorf("daemon is not running (socket %s)", cfg.Socket)
+		return fmt.Errorf("daemon is not running: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
 	var st server.Status

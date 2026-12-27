@@ -24,15 +24,28 @@ import (
 // its sessions, and opening a large cache scans its index.
 const StartTimeout = time.Minute
 
+// errUntrusted means another user listens on the daemon's socket.
+var errUntrusted = errors.New("refusing to use a daemon of another user")
+
 // Dial connects to the daemon without starting it.
 func Dial(cfg config.Config) (net.Conn, error) {
-	return net.Dial("unix", cfg.Socket)
+	conn, err := net.Dial("unix", cfg.Socket)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPeer(conn, cfg.Dir); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("socket %s: %w", cfg.Socket, err)
+	}
+	return conn, nil
 }
 
-// Connect connects to the daemon, starting it if it is not running.
+// Connect connects to the daemon, starting it if it is not running. It
+// fails at once if another user holds the socket: a new daemon could not
+// take it over.
 func Connect(cfg config.Config) (net.Conn, error) {
-	if conn, err := Dial(cfg); err == nil {
-		return conn, nil
+	if conn, err := Dial(cfg); err == nil || errors.Is(err, errUntrusted) {
+		return conn, err
 	}
 	// Serialize autostart so that a parallel build does not spawn a daemon
 	// per go command.
@@ -42,8 +55,8 @@ func Connect(cfg config.Config) (net.Conn, error) {
 		return nil, fmt.Errorf("spawn lock: %w", err)
 	}
 	defer func() { _ = lock.Close() }()
-	if conn, err := Dial(cfg); err == nil {
-		return conn, nil
+	if conn, err := Dial(cfg); err == nil || errors.Is(err, errUntrusted) {
+		return conn, err
 	}
 	if err := spawn(cfg); err != nil {
 		return nil, err
@@ -51,8 +64,8 @@ func Connect(cfg config.Config) (net.Conn, error) {
 	deadline := time.Now().Add(wait)
 	for {
 		conn, err := Dial(cfg)
-		if err == nil {
-			return conn, nil
+		if err == nil || errors.Is(err, errUntrusted) {
+			return conn, err
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("daemon did not start within %v (see %s): %w", wait, cfg.LogPath(), err)
